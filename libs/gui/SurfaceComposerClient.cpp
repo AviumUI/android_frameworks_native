@@ -706,6 +706,23 @@ void TransactionCompletedListener::removeReleaseBufferCallback(
     }
 }
 
+std::vector<TransactionCompletedCallback> TransactionCompletedListener::popCallbackFunctions(
+        const std::unordered_set<CallbackId, CallbackIdHash>& callbackIds) {
+    std::vector<TransactionCompletedCallback> callbacks;
+    std::scoped_lock<std::mutex> lock(mMutex);
+    callbacks.reserve(callbackIds.size());
+    for (const auto& callbackId : callbackIds) {
+        auto it = mCallbacks.find(callbackId);
+        if (it != mCallbacks.end()) {
+            if (it->second.callbackFunction) {
+                callbacks.push_back(std::move(it->second.callbackFunction));
+            }
+            mCallbacks.erase(it);
+        }
+    }
+    return callbacks;
+}
+
 SurfaceComposerClient::PresentationCallbackRAII::PresentationCallbackRAII(
         TransactionCompletedListener* tcl, int id) {
     mTcl = sp<TransactionCompletedListener>::fromExisting(tcl);
@@ -1007,7 +1024,15 @@ void SurfaceComposerClient::Transaction::releaseBufferIfOverwriting(const layer_
                 ->mReleaseCallbackThread.addReleaseCallback(releaseCallbackId, fence,
                                                             removeFromCache);
     } else if (listener) {
-        listener->onReleaseBuffer(releaseCallbackId, fence, UINT_MAX, removeFromCache);
+        if (IInterface::asBinder(listener)->localBinder() != nullptr) {
+            SurfaceComposerClient::getDefault()->mReleaseCallbackThread.addCallback(
+                    [listener, releaseCallbackId, fence, removeFromCache]() {
+                        listener->onReleaseBuffer(releaseCallbackId, fence, UINT_MAX,
+                                                  removeFromCache);
+                    });
+        } else {
+            listener->onReleaseBuffer(releaseCallbackId, fence, UINT_MAX, removeFromCache);
+        }
     }
 }
 
@@ -1268,6 +1293,25 @@ status_t SurfaceComposerClient::Transaction::apply(bool synchronous, bool oneWay
 
     cacheBuffers();
 
+    std::vector<layer_state_t> bufferStatesToRelease;
+    if (mMayContainBuffer) {
+        for (const auto& composerState : mState.mComposerStates) {
+            if (composerState.state.what & layer_state_t::eBufferChanged) {
+                bufferStatesToRelease.push_back(composerState.state);
+            }
+        }
+    }
+
+    std::unordered_set<CallbackId, CallbackIdHash> callbackIdsToRemove;
+    const sp<IBinder> localListener = IInterface::asBinder(mTransactionCompletedListener);
+    for (const auto& [listener, callbackInfo] : mListenerCallbacks) {
+        if (IInterface::asBinder(listener) != localListener) {
+            continue;
+        }
+        callbackIdsToRemove.insert(callbackInfo.callbackIds.begin(),
+                                   callbackInfo.callbackIds.end());
+    }
+
     if (oneWay) {
         if (synchronous) {
             ALOGE("Transaction attempted to set synchronous and one way at the same time"
@@ -1292,6 +1336,25 @@ status_t SurfaceComposerClient::Transaction::apply(bool synchronous, bool oneWay
     if (mLogCallPoints) {
         ALOG(LOG_DEBUG, LOG_SURFACE_CONTROL_REGISTRY, "Transaction %" PRIu64 " applied",
              mState.mId);
+    }
+
+    if (binderStatus != OK) {
+        for (const auto& bufferState : bufferStatesToRelease) {
+            releaseBufferIfOverwriting(bufferState);
+        }
+        if (mTransactionCompletedListener && !callbackIdsToRemove.empty()) {
+            auto callbacks =
+                    mTransactionCompletedListener->popCallbackFunctions(callbackIdsToRemove);
+            if (!callbacks.empty()) {
+                SurfaceComposerClient::getDefault()->mReleaseCallbackThread.addCallback(
+                        [callbacks = std::move(callbacks)]() {
+                            std::vector<SurfaceControlStats> emptyStats;
+                            for (const auto& callback : callbacks) {
+                                callback(-1 /* latchTime */, Fence::NO_FENCE, emptyStats);
+                            }
+                        });
+            }
+        }
     }
 
     // Clear the current states and flags
@@ -3738,15 +3801,29 @@ void ReleaseCallbackThread::addReleaseCallback(const ReleaseCallbackId& callback
     mReleaseCallbackPending.notify_one();
 }
 
+void ReleaseCallbackThread::addCallback(std::function<void()> callback) {
+    std::scoped_lock<std::mutex> lock(mMutex);
+    if (!mStarted) {
+        mThread = std::thread(&ReleaseCallbackThread::threadMain, this);
+        mStarted = true;
+    }
+
+    mPendingCallbacks.push(std::move(callback));
+    mReleaseCallbackPending.notify_one();
+}
+
 void ReleaseCallbackThread::threadMain() {
     const auto listener = TransactionCompletedListener::getInstance();
     std::queue<std::tuple<const ReleaseCallbackId, const sp<Fence>, bool>> callbackInfos;
+    std::queue<std::function<void()>> pendingCallbacks;
     while (true) {
         {
             std::unique_lock<std::mutex> lock(mMutex);
             base::ScopedLockAssertion assumeLocked(mMutex);
             callbackInfos = std::move(mCallbackInfos);
             mCallbackInfos = {};
+            pendingCallbacks = std::move(mPendingCallbacks);
+            mPendingCallbacks = {};
         }
 
         while (!callbackInfos.empty()) {
@@ -3755,10 +3832,18 @@ void ReleaseCallbackThread::threadMain() {
             callbackInfos.pop();
         }
 
+        while (!pendingCallbacks.empty()) {
+            auto callback = std::move(pendingCallbacks.front());
+            pendingCallbacks.pop();
+            if (callback) {
+                callback();
+            }
+        }
+
         {
             std::unique_lock<std::mutex> lock(mMutex);
             base::ScopedLockAssertion assumeLocked(mMutex);
-            if (mCallbackInfos.size() == 0) {
+            if (mCallbackInfos.empty() && mPendingCallbacks.empty()) {
                 mReleaseCallbackPending.wait(lock);
             }
         }

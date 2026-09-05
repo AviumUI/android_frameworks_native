@@ -133,6 +133,7 @@ using TrustedPresentationCallback = std::function<void(void*, bool)>;
 class ReleaseCallbackThread {
 public:
     void addReleaseCallback(const ReleaseCallbackId&, sp<Fence>, bool removeFromCache);
+    void addCallback(std::function<void()> callback);
     void threadMain();
 
 private:
@@ -142,6 +143,7 @@ private:
     std::condition_variable mReleaseCallbackPending;
     std::queue<std::tuple<const ReleaseCallbackId, const sp<Fence>, bool>> mCallbackInfos
             GUARDED_BY(mMutex);
+    std::queue<std::function<void()>> mPendingCallbacks GUARDED_BY(mMutex);
 };
 
 // ---------------------------------------------------------------------------
@@ -577,6 +579,7 @@ public:
         // Returns the current id of the transaction.
         // The id is updated every time the transaction is applied.
         uint64_t getId();
+        bool hasBuffer() const { return mMayContainBuffer; }
 
         // Sets the focus group ID for the surface, grouping it with other windows for focus
         // navigation.
@@ -1267,6 +1270,8 @@ public:
                          uint32_t currentMaxAcquiredBufferCount, bool removeFromCache) override;
 
     void removeReleaseBufferCallback(const ReleaseCallbackId& callbackId);
+    std::vector<TransactionCompletedCallback> popCallbackFunctions(
+            const std::unordered_set<CallbackId, CallbackIdHash>& callbackIds);
 
     // For Testing Only
     static void setInstance(const sp<TransactionCompletedListener>&);

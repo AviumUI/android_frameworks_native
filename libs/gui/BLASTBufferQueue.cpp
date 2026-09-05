@@ -825,6 +825,8 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
         return acquireNextBufferLocked(transaction);
     }
 
+    const uint64_t prevLastAcquiredBufferId = mLastAcquiredBufferId;
+    const uint64_t prevLastAcquiredFrameNumber = mLastAcquiredFrameNumber;
     mNumAcquired++;
     mLastAcquiredBufferId = buffer->getId();
     mLastAcquiredFrameNumber = bufferItem.mFrameNumber;
@@ -870,9 +872,22 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
     t->setDataspace(surfaceControl, static_cast<ui::Dataspace>(bufferItem.mDataSpace));
     t->setHdrMetadata(surfaceControl, bufferItem.mHdrMetadata);
     t->setSurfaceDamageRegion(surfaceControl, bufferItem.mSurfaceDamage);
-    t->addTransactionCompletedCallback(makeTransactionCallbackThunk(), nullptr);
-
-    mSurfaceControlsWithPendingCallback.push(surfaceControl);
+    auto transactionFailed = std::make_shared<std::atomic<bool>>(false);
+    auto transactionCallbackThunk = makeTransactionCallbackThunk();
+    t->addTransactionCompletedCallback(
+            [bbq = sp<BLASTBufferQueue>::fromExisting(this), transactionFailed,
+             transactionCallbackThunk = std::move(transactionCallbackThunk)](
+                    void* context, nsecs_t latchTime, const sp<Fence>& presentFence,
+                    const std::vector<SurfaceControlStats>& stats) {
+                {
+                    std::lock_guard _lock{bbq->mMutex};
+                    if (transactionFailed->load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                }
+                transactionCallbackThunk(context, latchTime, presentFence, stats);
+            },
+            nullptr);
 
     if (mState.updateDestinationFrame) {
         t->setDestinationFrame(surfaceControl, Rect(mState.size.width, mState.size.height));
@@ -922,6 +937,15 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
         mPendingFrameTimelines.pop();
     }
 
+    std::vector<std::tuple<uint64_t, SurfaceComposerClient::Transaction>>
+            savedPendingTransactions;
+    if (applyTransaction) {
+        for (const auto& [targetFrameNumber, pendingTx] : mPendingTransactions) {
+            if (bufferItem.mFrameNumber >= targetFrameNumber && !pendingTx.hasBuffer()) {
+                savedPendingTransactions.emplace_back(targetFrameNumber, pendingTx);
+            }
+        }
+    }
     mergePendingTransactions(t, bufferItem.mFrameNumber);
     if (applyTransaction) {
         // All transactions on our apply token are one-way. See comment on mLastAppliedFrameNumber
@@ -930,16 +954,27 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
             BQA_LOGE("Transaction Failure Details: Status: %d (%s), Pending Transactions Merged: "
                      "%zu, Transaction ID: %" PRIu64 ", Frame Number: %" PRIu64
                      ", Buffer Size: %dx%d",
-                     status, statusToString(status).c_str(), mPendingTransactions.size(),
+                     status, statusToString(status).c_str(), savedPendingTransactions.size(),
                      t->getId(), bufferItem.mFrameNumber, bufferItem.mGraphicBuffer->getWidth(),
                      bufferItem.mGraphicBuffer->getHeight());
+            transactionFailed->store(true, std::memory_order_relaxed);
+            releaseBuffer(releaseCallbackId, fence);
+            mLastAcquiredBufferId = prevLastAcquiredBufferId;
+            mLastAcquiredFrameNumber = prevLastAcquiredFrameNumber;
+            if (!savedPendingTransactions.empty()) {
+                mPendingTransactions.insert(
+                        mPendingTransactions.begin(),
+                        std::make_move_iterator(savedPendingTransactions.begin()),
+                        std::make_move_iterator(savedPendingTransactions.end()));
+            }
+            mCallbackCV.notify_all();
+            return status;
         }
-        LOG_ALWAYS_FATAL_IF(status != OK,
-                            "[%s] acquireNextBufferLocked failed to apply transaction. status=%s",
-                            mName.c_str(), statusToString(status).c_str());
+        mSurfaceControlsWithPendingCallback.push(surfaceControl);
         mLastAppliedFrameNumber = bufferItem.mFrameNumber;
         mState.setBufferHasBarrier = true;
     } else {
+        mSurfaceControlsWithPendingCallback.push(surfaceControl);
         if (mState.setBufferHasBarrier) {
             t->setBufferHasBarrier(surfaceControl, mLastAppliedFrameNumber);
         }
