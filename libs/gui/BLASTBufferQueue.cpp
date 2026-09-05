@@ -872,8 +872,6 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
     t->setSurfaceDamageRegion(surfaceControl, bufferItem.mSurfaceDamage);
     t->addTransactionCompletedCallback(makeTransactionCallbackThunk(), nullptr);
 
-    mSurfaceControlsWithPendingCallback.push(surfaceControl);
-
     if (mState.updateDestinationFrame) {
         t->setDestinationFrame(surfaceControl, Rect(mState.size.width, mState.size.height));
     }
@@ -933,13 +931,13 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
                      status, statusToString(status).c_str(), mPendingTransactions.size(),
                      t->getId(), bufferItem.mFrameNumber, bufferItem.mGraphicBuffer->getWidth(),
                      bufferItem.mGraphicBuffer->getHeight());
+            return status;
         }
-        LOG_ALWAYS_FATAL_IF(status != OK,
-                            "[%s] acquireNextBufferLocked failed to apply transaction. status=%s",
-                            mName.c_str(), statusToString(status).c_str());
+        mSurfaceControlsWithPendingCallback.push(surfaceControl);
         mLastAppliedFrameNumber = bufferItem.mFrameNumber;
         mState.setBufferHasBarrier = true;
     } else {
+        mSurfaceControlsWithPendingCallback.push(surfaceControl);
         if (mState.setBufferHasBarrier) {
             t->setBufferHasBarrier(surfaceControl, mLastAppliedFrameNumber);
         }
