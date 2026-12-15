@@ -592,16 +592,29 @@ Status ServiceManager::addService(const std::string& name, const sp<IBinder>& bi
     return Status::ok();
 }
 
+
+static bool isPrivateHalShimService(const std::string& name) {
+    return name.starts_with("loshalshim_") || name.starts_with("vendor.lineage.");
+}
+
+static bool canSeePrivateHalShim(const Access::CallingContext& ctx) {
+    if (ctx.uid < 10000) return true;
+    return ctx.sid.starts_with("u:r:system_app:") ||
+           ctx.sid.starts_with("u:r:platform_app:");
+}
+
 Status ServiceManager::listServices(int32_t dumpPriority, std::vector<std::string>* outList) {
     SM_PERFETTO_TRACE_FUNC();
 
-    if (!mAccess->canList(mAccess->getCallingContext())) {
+    auto ctx = mAccess->getCallingContext();
+    if (!mAccess->canList(ctx)) {
         return Status::fromExceptionCode(Status::EX_SECURITY, "SELinux denied.");
     }
+    const bool allowPrivateHalShim = canSeePrivateHalShim(ctx);
 
     size_t toReserve = 0;
     for (auto const& [name, service] : mNameToService) {
-        (void) name;
+        if (!allowPrivateHalShim && isPrivateHalShimService(name)) continue;
 
         if (service.dumpPriority & dumpPriority) ++toReserve;
     }
@@ -610,7 +623,7 @@ Status ServiceManager::listServices(int32_t dumpPriority, std::vector<std::strin
 
     outList->reserve(toReserve);
     for (auto const& [name, service] : mNameToService) {
-        (void) service;
+        if (!allowPrivateHalShim && isPrivateHalShimService(name)) continue;
 
         if (service.dumpPriority & dumpPriority) {
             outList->push_back(name);
@@ -719,6 +732,11 @@ binder::Status ServiceManager::getDeclaredInstances(const std::string& interface
             PERFETTO_TE_PROTO_FIELD_CSTR(kProtoInterfaceName, interface.c_str())));
 
     auto ctx = mAccess->getCallingContext();
+
+    if (!canSeePrivateHalShim(ctx) && isPrivateHalShimService(interface)) {
+        outReturn->clear();
+        return Status::ok();
+    }
 
     std::vector<std::string> allInstances;
 #ifndef VENDORSERVICEMANAGER
