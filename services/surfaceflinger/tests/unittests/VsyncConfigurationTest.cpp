@@ -47,6 +47,9 @@ public:
     TestableWorkDuration(Fps currentFps, Duration minSfDuration, Duration maxSfDuration,
                          Duration appDuration)
           : impl::WorkDuration(currentFps, minSfDuration, maxSfDuration, appDuration) {}
+
+protected:
+    impl::DurationOverrides getDurationOverrides() const override { return {}; }
 };
 
 class TestableWorkDurationWithFpsOverrides : public impl::WorkDuration {
@@ -54,20 +57,16 @@ public:
     TestableWorkDurationWithFpsOverrides(Fps currentFps, nsecs_t sfDuration, nsecs_t appDuration,
                                          nsecs_t sfEarlyDuration, nsecs_t appEarlyDuration,
                                          nsecs_t sfEarlyGlDuration, nsecs_t appEarlyGlDuration,
-                                         std::unordered_map<std::string, nsecs_t> overrides)
+                                         impl::DurationOverrides overrides)
           : impl::WorkDuration(currentFps, sfDuration, appDuration, sfEarlyDuration,
                                appEarlyDuration, sfEarlyGlDuration, appEarlyGlDuration, 0),
             mOverrides(std::move(overrides)) {}
 
 protected:
-    std::optional<nsecs_t> getDurationOverride(const char* basePropName, int fps) const override {
-        const auto it = mOverrides.find(std::string(basePropName) + '.' + std::to_string(fps));
-        if (it == mOverrides.end()) return std::nullopt;
-        return it->second;
-    }
+    impl::DurationOverrides getDurationOverrides() const override { return mOverrides; }
 
 private:
-    const std::unordered_map<std::string, nsecs_t> mOverrides;
+    const impl::DurationOverrides mOverrides;
 };
 
 class WorkDurationTest : public testing::Test {
