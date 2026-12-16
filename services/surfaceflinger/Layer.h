@@ -383,6 +383,8 @@ public:
 
     virtual uid_t getOwnerUid() const { return mOwnerUid; }
 
+    gui::WindowInfo::Type getWindowType() const { return mWindowType; }
+
     // Returns true if there is a previous buffer
     bool hasPreviousBuffer() const {
         return mPreviousReleaseCallbackId != ReleaseCallbackId::INVALID_ID;
