@@ -595,6 +595,7 @@ private:
     void addRecentEventLocked(std::shared_ptr<const EventEntry> entry) REQUIRES(mLock);
 
     nsecs_t mSystemGestureDownTime GUARDED_BY(mLock);
+    nsecs_t mSystemGestureFreezeDeadline GUARDED_BY(mLock);
 
     // Blocked event latency optimization.  Drops old events when the user intends
     // to transfer focus to a new application.
