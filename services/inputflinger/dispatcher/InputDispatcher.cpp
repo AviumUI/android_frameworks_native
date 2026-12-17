@@ -959,6 +959,7 @@ InputDispatcher::InputDispatcher(
         mConnectionManager(mLooper),
         mTouchStates(mWindowInfos, mConnectionManager),
         mSystemGestureDownTime(LLONG_MIN),
+        mSystemGestureFreezeDeadline(LLONG_MIN),
         mNextUnblockedEvent(nullptr),
         mDispatchEnabled(false),
         mDispatchFrozen(false),
@@ -1319,8 +1320,17 @@ void InputDispatcher::dispatchOnceInnerLocked(nsecs_t& nextWakeupTime) {
     }
 
     if (mDispatchFrozenExt) {
-        LOG_IF(INFO, DEBUG_FOCUS) << "Dispatch frozen for system gesture. Waiting some more.";
-        return;
+        if (mSystemGestureFreezeDeadline == LLONG_MIN ||
+            currentTime >= mSystemGestureFreezeDeadline) {
+            ALOGW("System gesture dispatch freeze timed out; auto-unfreezing");
+            mDispatchFrozenExt = false;
+            mBlockNextSystemGesture = false;
+            mSystemGestureFreezeDeadline = LLONG_MIN;
+        } else {
+            nextWakeupTime = std::min(nextWakeupTime, mSystemGestureFreezeDeadline);
+            LOG_IF(INFO, DEBUG_FOCUS) << "Dispatch frozen for system gesture. Waiting some more.";
+            return;
+        }
     }
 
     // Ready to start a new event.
@@ -5133,6 +5143,8 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
             mBlockNextSystemGesture = true;
             mDispatchFrozenExt = true;
             mSystemGestureDownTime = args.eventTime;
+            mSystemGestureFreezeDeadline = now() + 400 * 1000000LL;
+            needWakeFromSystemGesture = true;
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE)) {
             if (args.eventTime - mSystemGestureDownTime < 300 * 1000000LL) {
                 mLock.unlock();
@@ -5141,18 +5153,24 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
             if (mBlockNextSystemGesture || mDispatchFrozenExt) {
                 mBlockNextSystemGesture = false;
                 mDispatchFrozenExt = false;
+                mSystemGestureFreezeDeadline = LLONG_MIN;
                 needWakeFromSystemGesture = true;
             }
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE_TRIGGERED)) {
+            if (mDispatchFrozenExt) {
+                mSystemGestureFreezeDeadline = now() + 600 * 1000000LL;
+            }
             mLock.unlock();
             return;
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_RESET)) {
             mBlockNextSystemGesture = true;
             mDispatchFrozenExt = false;
+            mSystemGestureFreezeDeadline = LLONG_MIN;
             needWakeFromSystemGesture = true;
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_CANCELED)) {
             mBlockNextSystemGesture = false;
             mDispatchFrozenExt = false;
+            mSystemGestureFreezeDeadline = LLONG_MIN;
             needWakeFromSystemGesture = true;
         }
 
@@ -5493,6 +5511,8 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
                 mBlockNextSystemGesture = true;
                 mDispatchFrozenExt = true;
                 mSystemGestureDownTime = motionEvent.getEventTime();
+                mSystemGestureFreezeDeadline = now() + 400 * 1000000LL;
+                needWakeFromSystemGesture = true;
             } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE)) {
                 if (motionEvent.getEventTime() - mSystemGestureDownTime < 300 * 1000000LL) {
                     mLock.unlock();
@@ -5501,18 +5521,24 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
                 if (mBlockNextSystemGesture || mDispatchFrozenExt) {
                     mBlockNextSystemGesture = false;
                     mDispatchFrozenExt = false;
+                    mSystemGestureFreezeDeadline = LLONG_MIN;
                     needWakeFromSystemGesture = true;
                 }
             } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE_TRIGGERED)) {
+                if (mDispatchFrozenExt) {
+                    mSystemGestureFreezeDeadline = now() + 600 * 1000000LL;
+                }
                 mLock.unlock();
                 return InputEventInjectionResult::SUCCEEDED;
             } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_RESET)) {
                 mBlockNextSystemGesture = true;
                 mDispatchFrozenExt = false;
+                mSystemGestureFreezeDeadline = LLONG_MIN;
                 needWakeFromSystemGesture = true;
             } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_CANCELED)) {
                 mBlockNextSystemGesture = false;
                 mDispatchFrozenExt = false;
+                mSystemGestureFreezeDeadline = LLONG_MIN;
                 needWakeFromSystemGesture = true;
             }
 
