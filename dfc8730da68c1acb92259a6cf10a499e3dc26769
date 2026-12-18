@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "ee736377_ec118963",
+        "filename": "libs/gui/BLASTBufferQueue.cpp",
+        "patchSetId": 1
+      },
+      "lineNbr": 934,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-18T05:30:23Z",
+      "side": 1,
+      "message": "`t-\u003eapply()` 失败后直接返回，未回滚此前 `acquireBuffer` 更新的 `mNumAcquired` / `mSubmitted` 与已通过 `mergePendingTransactions()` 消费的 `mPendingTransactions`，且上层 `removeCallbackFunctions()` 直接移除回调未通知等待方，易造成缓冲泄漏或队列卡死。",
+      "revId": "dfc8730da68c1acb92259a6cf10a499e3dc26769",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "99de0e9e_6f9e912c",
+        "filename": "libs/gui/SurfaceComposerClient.cpp",
+        "patchSetId": 1
+      },
+      "lineNbr": 1326,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-18T05:30:23Z",
+      "side": 1,
+      "message": "`BLASTBufferQueue::acquireNextBufferLocked()` 在持有非递归锁 `mMutex` 时调用 `t-\u003eapply()`，失败路径在此同步调用 `releaseBufferIfOverwriting()` 会直接回调 `BLASTBufferQueue::releaseBufferCallback()` 再次尝试获取 `mMutex`，导致必然自死锁。需避免在 `apply()` 失败路径同步重入调用方锁（例如解耦回调或交由调用方在解锁后处理）。",
+      "revId": "dfc8730da68c1acb92259a6cf10a499e3dc26769",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
