@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "31ae2c72_802e82d9",
+        "filename": "services/inputflinger/dispatcher/InputDispatcher.cpp",
+        "patchSetId": 1
+      },
+      "lineNbr": 1363,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-18T05:30:27Z",
+      "side": 1,
+      "message": "此处命中首个手势事件（ACTION_DOWN）即清零 mBlockNextSystemGesture，而手势完成时 ACTION_UP（带 SYSTEM_GESTURE_RESET）同样入队在 mInboundQueue 中，导致紧随其后的 ACTION_UP 因标志已清零而泄漏到 dispatchMotionLocked。建议对 SYSTEM_GESTURE_RESET 直接在 notifyMotion 丢弃不入队，或仅在消费到 RESET 时清零该标志。",
+      "revId": "9bd69329f3d8e34307a104cca297a50b83c45c6e",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "63c2a117_a5c81e6e",
+        "filename": "services/inputflinger/dispatcher/InputDispatcher.cpp",
+        "patchSetId": 1
+      },
+      "lineNbr": 5132,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-18T05:30:27Z",
+      "side": 1,
+      "message": "两处问题：1) 在 shouldSendMotionToInputFilterLocked(args) 之前修改冻结状态并提前 return，开启 InputFilter 时重注入事件（PolicyFlag::FILTERED）跳过 interceptMotionBeforeQueueingExt 会丢失手势标志导致泄漏；2) 300ms 超时解冻未通知上层策略，与策略层状态失步时后续 RESET 会丢弃 ACTION_UP 导致应用触摸卡死。",
+      "revId": "9bd69329f3d8e34307a104cca297a50b83c45c6e",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
