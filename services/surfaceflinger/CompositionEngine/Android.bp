@@ -99,7 +99,7 @@ cc_library {
     }),
     whole_static_libs: select(soong_config_variable("surfaceflinger", "udfps_lib"), {
         any @ flag_val: [flag_val],
-        default: ["surfaceflinger_udfps_lib"],
+        default: [],
     }),
     srcs: [
         ":libcompositionengine_sources",
