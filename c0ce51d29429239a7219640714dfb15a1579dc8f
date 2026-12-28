@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "b3c3866e_6001db12",
+        "filename": "libs/gui/SurfaceComposerClient.cpp",
+        "patchSetId": 1
+      },
+      "lineNbr": 1231,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-28T16:32:15Z",
+      "side": 1,
+      "message": "use-after-move 缺陷：第 1222 行已通过 sf-\u003esetTransactionState(std::move(state), applyToken) 移走 state，此处在 binderStatus !\u003d OK 分支继续遍历 state.mComposerStates 会访问已移动对象（mComposerStates 可能已被清空），导致事务提交失败时 releaseBufferIfOverwriting() 无法释放 buffer。请在 std::move(state) 前保留必要的释放信息或避免在移动后读取 state。",
+      "revId": "c0ce51d29429239a7219640714dfb15a1579dc8f",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
