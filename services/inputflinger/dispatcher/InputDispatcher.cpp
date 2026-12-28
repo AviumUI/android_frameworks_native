@@ -35,14 +35,19 @@
 #include <private/android_filesystem_config.h>
 #include <unistd.h>
 #include <utils/StrongPointer.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include <utils/Trace.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <ctime>
 #include <expected>
 #include <flat_map>
@@ -958,14 +963,11 @@ InputDispatcher::InputDispatcher(
         mMinTimeBetweenUserActivityPokes(DEFAULT_USER_ACTIVITY_POKE_INTERVAL),
         mConnectionManager(mLooper),
         mTouchStates(mWindowInfos, mConnectionManager),
-        mSystemGestureDownTime(LLONG_MIN),
-        mSystemGestureFreezeDeadline(LLONG_MIN),
+        mSystemGestureFreezeDeadline(LLONG_MAX),
         mNextUnblockedEvent(nullptr),
         mDispatchEnabled(false),
         mDispatchFrozen(false),
         mDispatchFrozenExt(false),
-        mBlockNextSystemGesture(false),
-        mSystemGestureTimedOut(false),
         mInputFilterEnabled(false),
         mFocusedDisplayId(ui::LogicalDisplayId::DEFAULT),
         mWindowTokenWithPointerCapture(nullptr),
@@ -1321,13 +1323,10 @@ void InputDispatcher::dispatchOnceInnerLocked(nsecs_t& nextWakeupTime) {
     }
 
     if (mDispatchFrozenExt) {
-        if (mSystemGestureFreezeDeadline == LLONG_MIN ||
-            currentTime >= mSystemGestureFreezeDeadline) {
-            ALOGW("System gesture dispatch freeze timed out; auto-unfreezing");
+        if (currentTime >= mSystemGestureFreezeDeadline) {
+            ALOGW("System gesture dispatch freeze timed out; unfreezing.");
             mDispatchFrozenExt = false;
-            mBlockNextSystemGesture = false;
-            mSystemGestureTimedOut = true;
-            mSystemGestureFreezeDeadline = LLONG_MIN;
+            mSystemGestureFreezeDeadline = LLONG_MAX;
         } else {
             nextWakeupTime = std::min(nextWakeupTime, mSystemGestureFreezeDeadline);
             LOG_IF(INFO, DEBUG_FOCUS) << "Dispatch frozen for system gesture. Waiting some more.";
@@ -1365,19 +1364,6 @@ void InputDispatcher::dispatchOnceInnerLocked(nsecs_t& nextWakeupTime) {
         dropReason = DropReason::POLICY;
     } else if (!mDispatchEnabled) {
         dropReason = DropReason::DISABLED;
-    }
-
-    bool isSystemGesture = pendingEvent->policyFlags.any(
-            ftl::Flags<PolicyFlag>{PolicyFlag::SYSTEM_GESTURE_DOWN,
-                                   PolicyFlag::SYSTEM_GESTURE_MOVE,
-                                   PolicyFlag::SYSTEM_GESTURE_MOVE_TRIGGERED,
-                                   PolicyFlag::SYSTEM_GESTURE_RESET});
-    if (mBlockNextSystemGesture) {
-        if (isSystemGesture) {
-            dropReason = DropReason::POLICY;
-        } else if (pendingEvent->type == EventEntry::Type::MOTION) {
-            mBlockNextSystemGesture = false;
-        }
     }
 
     if (mNextUnblockedEvent == pendingEvent) {
@@ -1975,6 +1961,8 @@ bool InputDispatcher::dispatchDeviceResetLocked(nsecs_t currentTime,
 
     // Remove all active pointers from this device
     mTouchStates.removeAllPointersForDevice(entry.deviceId);
+    mDispatchFrozenExt = false;
+    mSystemGestureFreezeDeadline = LLONG_MAX;
     return true;
 }
 
@@ -5102,33 +5090,94 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
     ftl::Flags<PolicyFlag> policyFlags = args.policyFlags;
     policyFlags |= PolicyFlag::TRUSTED;
 
-    bool willFilterMotion = false;
-    ui::Transform displayTransform;
-    {
-        std::scoped_lock _l(mLock);
-        displayTransform = mWindowInfos.getDisplayTransform(args.displayId);
-        willFilterMotion = shouldSendMotionToInputFilterLocked(args);
-    }
+    constexpr nsecs_t kSystemGestureDownFreezeTimeoutNs = 400'000'000LL;
+    constexpr nsecs_t kSystemGestureTriggeredFreezeTimeoutNs = 600'000'000LL;
 
-    MotionEvent extEvent;
-    extEvent.initialize(args.id, args.deviceId, args.source, args.displayId, INVALID_HMAC,
-                        args.action, args.actionButton, args.flags,
-                        AMOTION_EVENT_EDGE_FLAG_NONE, args.metaState, args.buttonState,
-                        args.classification, displayTransform, args.xPrecision, args.yPrecision,
-                        args.xCursorPosition, args.yCursorPosition, displayTransform,
-                        args.downTime, args.eventTime, args.getPointerCount(),
-                        args.pointerProperties.data(), args.pointerCoords.data());
+    const int32_t maskedAction = MotionEvent::getActionMasked(args.action);
+    const bool isTouchAction =
+            maskedAction == AMOTION_EVENT_ACTION_DOWN ||
+            maskedAction == AMOTION_EVENT_ACTION_MOVE ||
+            maskedAction == AMOTION_EVENT_ACTION_UP ||
+            maskedAction == AMOTION_EVENT_ACTION_CANCEL ||
+            maskedAction == AMOTION_EVENT_ACTION_POINTER_DOWN ||
+            maskedAction == AMOTION_EVENT_ACTION_POINTER_UP;
+    const bool isDefaultTouchscreen =
+            args.displayId == ui::LogicalDisplayId::DEFAULT &&
+            (args.source & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN &&
+            args.getPointerCount() > 0 && isTouchAction;
+
+    auto isPopupGestureEnabled = []() -> bool {
+#if defined(__ANDROID__)
+        static std::atomic<const prop_info*> sPropInfo{nullptr};
+        static std::atomic<uint32_t> sLastAreaSerial{UINT32_MAX};
+        static std::atomic<uint32_t> sLastPropSerial{UINT32_MAX};
+        static std::atomic<bool> sCachedValue{false};
+
+        const prop_info* pi = sPropInfo.load(std::memory_order_acquire);
+        if (pi == nullptr) {
+            const uint32_t areaSerial = __system_property_area_serial();
+            if (areaSerial == sLastAreaSerial.load(std::memory_order_acquire)) {
+                return false;
+            }
+            pi = __system_property_find("persist.avium.popup_gesture");
+            if (pi == nullptr) {
+                sLastAreaSerial.store(areaSerial, std::memory_order_release);
+                return false;
+            }
+            sPropInfo.store(pi, std::memory_order_release);
+        }
+        const uint32_t propSerial = __system_property_serial(pi);
+        if (propSerial != sLastPropSerial.load(std::memory_order_acquire)) {
+            bool enabled = false;
+            __system_property_read_callback(
+                    pi,
+                    [](void* cookie, const char*, const char* value, uint32_t) {
+                        *static_cast<bool*>(cookie) =
+                                (std::strcmp(value, "true") == 0 || std::strcmp(value, "1") == 0);
+                    },
+                    &enabled);
+            sCachedValue.store(enabled, std::memory_order_relaxed);
+            sLastPropSerial.store(propSerial, std::memory_order_release);
+            return enabled;
+        }
+        return sCachedValue.load(std::memory_order_relaxed);
+#else
+        return false;
+#endif
+    };
+
+    const bool shouldCheckSystemGesture = isDefaultTouchscreen && isPopupGestureEnabled();
 
     bool shouldIntercept =
             shouldAllowPolicyToInterceptMotion(args.displayId, /*byref*/ policyFlags);
     uint32_t rawPolicyFlags = policyFlags.get();
+    bool willFilterMotion = false;
     android::base::Timer t;
     if (shouldIntercept) {
         mPolicy.interceptMotionBeforeQueueing(args.displayId, args.source, args.action,
                                               args.eventTime, /*byref*/ rawPolicyFlags);
     }
-    if (!willFilterMotion) {
-        mPolicy.interceptMotionBeforeQueueingExt(extEvent, /*byref*/ rawPolicyFlags);
+    if (shouldCheckSystemGesture) {
+        ui::Transform displayTransform;
+        {
+            std::scoped_lock _l(mLock);
+            willFilterMotion = shouldSendMotionToInputFilterLocked(args);
+            if (!willFilterMotion) {
+                displayTransform = mWindowInfos.getDisplayTransform(args.displayId);
+            }
+        }
+        if (!willFilterMotion) {
+            MotionEvent extEvent;
+            extEvent.initialize(args.id, args.deviceId, args.source, args.displayId, INVALID_HMAC,
+                                args.action, args.actionButton, args.flags,
+                                AMOTION_EVENT_EDGE_FLAG_NONE, args.metaState, args.buttonState,
+                                args.classification, displayTransform, args.xPrecision,
+                                args.yPrecision, args.xCursorPosition, args.yCursorPosition,
+                                displayTransform, args.downTime, args.eventTime,
+                                args.getPointerCount(), args.pointerProperties.data(),
+                                args.pointerCoords.data());
+            mPolicy.interceptMotionBeforeQueueingExt(extEvent, /*byref*/ rawPolicyFlags);
+        }
     }
     if (t.duration() > SLOW_INTERCEPTION_THRESHOLD) {
         ALOGW("Excessive delay in interceptMotionBeforeQueueing; took %s ms",
@@ -5149,7 +5198,7 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
         }
 
         if (shouldSendMotionToInputFilterLocked(args)) {
-            displayTransform = mWindowInfos.getDisplayTransform(args.displayId);
+            const ui::Transform displayTransform = mWindowInfos.getDisplayTransform(args.displayId);
 
             mLock.unlock();
 
@@ -5168,7 +5217,7 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
                 return; // event was consumed by the filter
             }
 
-            if (willFilterMotion) {
+            if (shouldCheckSystemGesture && willFilterMotion) {
                 uint32_t extPolicyFlags = policyFlags.get();
                 mPolicy.interceptMotionBeforeQueueingExt(event, /*byref*/ extPolicyFlags);
                 policyFlags = ftl::Flags<PolicyFlag>(extPolicyFlags);
@@ -5178,52 +5227,38 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
         }
 
         if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_DOWN)) {
-            mBlockNextSystemGesture = true;
             mDispatchFrozenExt = true;
-            mSystemGestureTimedOut = false;
-            mSystemGestureDownTime = args.eventTime;
-            mSystemGestureFreezeDeadline = now() + 400 * 1000000LL;
+            mSystemGestureFreezeDeadline = now() + kSystemGestureDownFreezeTimeoutNs;
             needWakeFromSystemGesture = true;
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE)) {
-            if (!mSystemGestureTimedOut &&
-                args.eventTime - mSystemGestureDownTime < 300 * 1000000LL) {
-                mLock.unlock();
-                return;
-            }
-            if (mBlockNextSystemGesture || mDispatchFrozenExt) {
-                mBlockNextSystemGesture = false;
-                mDispatchFrozenExt = false;
-                mSystemGestureTimedOut = true;
-                mSystemGestureFreezeDeadline = LLONG_MIN;
-                needWakeFromSystemGesture = true;
-            }
+            // Keep frozen (do not reset deadline); enqueue MOVE so it replays cleanly if canceled.
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE_TRIGGERED)) {
-            if (!mSystemGestureTimedOut) {
-                if (mDispatchFrozenExt) {
-                    mSystemGestureFreezeDeadline = now() + 600 * 1000000LL;
-                }
-                mLock.unlock();
-                return;
+            mDispatchFrozenExt = true;
+            mSystemGestureFreezeDeadline = now() + kSystemGestureTriggeredFreezeTimeoutNs;
+            dropBufferedSystemGestureEventsLocked();
+            mLock.unlock();
+            mLooper->wake();
+            return;
+        } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_CANCELED)) {
+            if (mDispatchFrozenExt) {
+                mDispatchFrozenExt = false;
+                mSystemGestureFreezeDeadline = LLONG_MAX;
+                needWakeFromSystemGesture = true;
             }
         } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_RESET)) {
-            mSystemGestureFreezeDeadline = LLONG_MIN;
-            if (mSystemGestureTimedOut) {
-                mSystemGestureTimedOut = false;
-                mBlockNextSystemGesture = false;
-                mDispatchFrozenExt = false;
-                needWakeFromSystemGesture = true;
-            } else {
-                mBlockNextSystemGesture = true;
-                mDispatchFrozenExt = false;
+            mDispatchFrozenExt = false;
+            mSystemGestureFreezeDeadline = LLONG_MAX;
+            dropBufferedSystemGestureEventsLocked();
+            if (!mTouchStates.hasTouchingOrHoveringPointers(args.displayId, args.deviceId)) {
                 mLock.unlock();
                 mLooper->wake();
                 return;
             }
-        } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_CANCELED)) {
-            mSystemGestureTimedOut = false;
-            mBlockNextSystemGesture = false;
+            needWakeFromSystemGesture = true;
+        } else if (!shouldCheckSystemGesture && isDefaultTouchscreen && mDispatchFrozenExt) {
+            // Popup gesture was disabled mid-gesture; unfreeze immediately.
             mDispatchFrozenExt = false;
-            mSystemGestureFreezeDeadline = LLONG_MIN;
+            mSystemGestureFreezeDeadline = LLONG_MAX;
             needWakeFromSystemGesture = true;
         }
 
@@ -5316,9 +5351,14 @@ void InputDispatcher::notifyDeviceReset(const NotifyDeviceResetArgs& args) {
     { // acquire lock
         std::scoped_lock _l(mLock);
 
+        if (mDispatchFrozenExt) {
+            mDispatchFrozenExt = false;
+            mSystemGestureFreezeDeadline = LLONG_MAX;
+            needWake = true;
+        }
         std::unique_ptr<DeviceResetEntry> newEntry =
                 std::make_unique<DeviceResetEntry>(args.id, args.eventTime, args.deviceId);
-        needWake = enqueueInboundEventLocked(std::move(newEntry));
+        needWake |= enqueueInboundEventLocked(std::move(newEntry));
 
         for (auto it = mVerifiersByDisplay.begin(); it != mVerifiersByDisplay.end(); ++it) {
             it->second.resetDevice(args.deviceId);
@@ -5423,7 +5463,6 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
     const bool isAsync = syncMode == InputEventInjectionSync::NONE;
     auto injectionState = std::make_shared<InjectionState>(targetUid, isAsync);
 
-    bool needWakeFromSystemGesture = false;
     std::queue<std::unique_ptr<EventEntry>> injectedEntries;
     switch (event->getType()) {
         case InputEventType::KEY: {
@@ -5489,30 +5528,22 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
                     : event->getDisplayId();
             ftl::Flags<MotionFlag> flags = motionEvent.getFlags();
 
-            {
-                MotionEvent extEvent;
-                extEvent.copyFrom(&motionEvent, true);
-
-                uint32_t rawPolicyFlagsToIntercept = policyFlags.get();
-                android::base::Timer t;
-                if (!policyFlags.test(PolicyFlag::FILTERED)) {
-                    bool shouldIntercept =
-                            shouldAllowPolicyToInterceptMotion(displayId, /*byref*/ policyFlags);
-                    rawPolicyFlagsToIntercept = policyFlags.get();
-                    if (shouldIntercept) {
-                        nsecs_t eventTime = motionEvent.getEventTime();
-                        mPolicy.interceptMotionBeforeQueueing(displayId, motionEvent.getSource(),
-                                                              motionEvent.getAction(), eventTime,
-                                                              /*byref*/ rawPolicyFlagsToIntercept);
+            if (!policyFlags.test(PolicyFlag::FILTERED)) {
+                bool shouldIntercept =
+                        shouldAllowPolicyToInterceptMotion(displayId, /*byref*/ policyFlags);
+                if (shouldIntercept) {
+                    uint32_t rawPolicyFlagsToIntercept = policyFlags.get();
+                    nsecs_t eventTime = motionEvent.getEventTime();
+                    android::base::Timer t;
+                    mPolicy.interceptMotionBeforeQueueing(displayId, motionEvent.getSource(),
+                                                          motionEvent.getAction(), eventTime,
+                                                          /*byref*/ rawPolicyFlagsToIntercept);
+                    if (t.duration() > SLOW_INTERCEPTION_THRESHOLD) {
+                        ALOGW("Excessive delay in interceptMotionBeforeQueueing; took %s ms",
+                              std::to_string(t.duration().count()).c_str());
                     }
+                    policyFlags = ftl::Flags<PolicyFlag>(rawPolicyFlagsToIntercept);
                 }
-                mPolicy.interceptMotionBeforeQueueingExt(extEvent,
-                                                         /*byref*/ rawPolicyFlagsToIntercept);
-                if (t.duration() > SLOW_INTERCEPTION_THRESHOLD) {
-                    ALOGW("Excessive delay in interceptMotionBeforeQueueing; took %s ms",
-                          std::to_string(t.duration().count()).c_str());
-                }
-                policyFlags = ftl::Flags<PolicyFlag>(rawPolicyFlagsToIntercept);
             }
 
             if (policyFlags.test(PolicyFlag::INJECTED_FROM_ACCESSIBILITY)) {
@@ -5537,56 +5568,6 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
                 if (mTouchStates.hasTouchingOrHoveringPointers(displayId, resolvedDeviceId)) {
                     policyFlags |= PolicyFlag::PASS_TO_USER;
                 }
-            }
-
-            if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_DOWN)) {
-                mBlockNextSystemGesture = true;
-                mDispatchFrozenExt = true;
-                mSystemGestureTimedOut = false;
-                mSystemGestureDownTime = motionEvent.getEventTime();
-                mSystemGestureFreezeDeadline = now() + 400 * 1000000LL;
-                needWakeFromSystemGesture = true;
-            } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE)) {
-                if (!mSystemGestureTimedOut &&
-                    motionEvent.getEventTime() - mSystemGestureDownTime < 300 * 1000000LL) {
-                    mLock.unlock();
-                    return InputEventInjectionResult::SUCCEEDED;
-                }
-                if (mBlockNextSystemGesture || mDispatchFrozenExt) {
-                    mBlockNextSystemGesture = false;
-                    mDispatchFrozenExt = false;
-                    mSystemGestureTimedOut = true;
-                    mSystemGestureFreezeDeadline = LLONG_MIN;
-                    needWakeFromSystemGesture = true;
-                }
-            } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_MOVE_TRIGGERED)) {
-                if (!mSystemGestureTimedOut) {
-                    if (mDispatchFrozenExt) {
-                        mSystemGestureFreezeDeadline = now() + 600 * 1000000LL;
-                    }
-                    mLock.unlock();
-                    return InputEventInjectionResult::SUCCEEDED;
-                }
-            } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_RESET)) {
-                mSystemGestureFreezeDeadline = LLONG_MIN;
-                if (mSystemGestureTimedOut) {
-                    mSystemGestureTimedOut = false;
-                    mBlockNextSystemGesture = false;
-                    mDispatchFrozenExt = false;
-                    needWakeFromSystemGesture = true;
-                } else {
-                    mBlockNextSystemGesture = true;
-                    mDispatchFrozenExt = false;
-                    mLock.unlock();
-                    mLooper->wake();
-                    return InputEventInjectionResult::SUCCEEDED;
-                }
-            } else if (policyFlags.test(PolicyFlag::SYSTEM_GESTURE_CANCELED)) {
-                mSystemGestureTimedOut = false;
-                mBlockNextSystemGesture = false;
-                mDispatchFrozenExt = false;
-                mSystemGestureFreezeDeadline = LLONG_MIN;
-                needWakeFromSystemGesture = true;
             }
 
             const nsecs_t* sampleEventTimes = motionEvent.getSampleEventTimes();
@@ -5660,7 +5641,7 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
 
     mLock.unlock();
 
-    if (needWake || needWakeFromSystemGesture) {
+    if (needWake) {
         mLooper->wake();
     }
 
@@ -6437,6 +6418,8 @@ void InputDispatcher::setInputDispatchMode(bool enabled, bool frozen) {
             }
 
             if (mDispatchEnabled && !enabled) {
+                mDispatchFrozenExt = false;
+                mSystemGestureFreezeDeadline = LLONG_MAX;
                 resetAndDropEverythingLocked("dispatcher is being disabled");
             }
 
@@ -6747,8 +6730,31 @@ bool InputDispatcher::waitForWindow(const sp<IBinder>& windowToken,
     });
 }
 
+void InputDispatcher::dropBufferedSystemGestureEventsLocked() {
+    static constexpr ftl::Flags<PolicyFlag> kBufferedSystemGestureMask =
+            ftl::Flags<PolicyFlag>{PolicyFlag::SYSTEM_GESTURE_DOWN,
+                                   PolicyFlag::SYSTEM_GESTURE_MOVE};
+    const size_t erased = std::erase_if(
+            mInboundQueue,
+            [this](const std::shared_ptr<const EventEntry>& entry) REQUIRES(mLock) {
+                if (entry->type != EventEntry::Type::MOTION) {
+                    return false;
+                }
+                if (!entry->policyFlags.any(kBufferedSystemGestureMask)) {
+                    return false;
+                }
+                releaseInboundEventLocked(entry);
+                return true;
+            });
+    if (erased > 0) {
+        traceInboundQueueLengthLocked();
+    }
+}
+
 void InputDispatcher::resetAndDropEverythingLocked(const char* reason) {
     LOG_IF(INFO, DEBUG_FOCUS) << "Resetting and dropping all events (" << reason << ").";
+    mDispatchFrozenExt = false;
+    mSystemGestureFreezeDeadline = LLONG_MAX;
 
     ScopedSyntheticEventTracer traceContext(mTracer);
     CancellationOptions options(CancellationOptions::Mode::CANCEL_ALL_EVENTS, reason,
