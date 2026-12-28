@@ -709,17 +709,23 @@ void TransactionCompletedListener::removeReleaseBufferCallback(
 std::vector<TransactionCompletedCallback> TransactionCompletedListener::popCallbackFunctions(
         const std::unordered_set<CallbackId, CallbackIdHash>& callbackIds) {
     std::vector<TransactionCompletedCallback> callbacks;
-    std::scoped_lock<std::mutex> lock(mMutex);
-    callbacks.reserve(callbackIds.size());
-    for (const auto& callbackId : callbackIds) {
-        auto it = mCallbacks.find(callbackId);
-        if (it != mCallbacks.end()) {
-            if (it->second.callbackFunction) {
-                callbacks.push_back(std::move(it->second.callbackFunction));
+    std::vector<CallbackTranslation> removedCallbacks;
+    {
+        std::scoped_lock<std::mutex> lock(mMutex);
+        callbacks.reserve(callbackIds.size());
+        removedCallbacks.reserve(callbackIds.size());
+        for (const auto& callbackId : callbackIds) {
+            auto it = mCallbacks.find(callbackId);
+            if (it != mCallbacks.end()) {
+                if (it->second.callbackFunction) {
+                    callbacks.push_back(std::move(it->second.callbackFunction));
+                }
+                removedCallbacks.push_back(std::move(it->second));
+                mCallbacks.erase(it);
             }
-            mCallbacks.erase(it);
         }
     }
+    // Destroy remaining removed callback state outside mMutex to avoid lock contention.
     return callbacks;
 }
 
@@ -1293,25 +1299,6 @@ status_t SurfaceComposerClient::Transaction::apply(bool synchronous, bool oneWay
 
     cacheBuffers();
 
-    std::vector<layer_state_t> bufferStatesToRelease;
-    if (mMayContainBuffer) {
-        for (const auto& composerState : mState.mComposerStates) {
-            if (composerState.state.what & layer_state_t::eBufferChanged) {
-                bufferStatesToRelease.push_back(composerState.state);
-            }
-        }
-    }
-
-    std::unordered_set<CallbackId, CallbackIdHash> callbackIdsToRemove;
-    const sp<IBinder> localListener = IInterface::asBinder(mTransactionCompletedListener);
-    for (const auto& [listener, callbackInfo] : mListenerCallbacks) {
-        if (IInterface::asBinder(listener) != localListener) {
-            continue;
-        }
-        callbackIdsToRemove.insert(callbackInfo.callbackIds.begin(),
-                                   callbackInfo.callbackIds.end());
-    }
-
     if (oneWay) {
         if (synchronous) {
             ALOGE("Transaction attempted to set synchronous and one way at the same time"
@@ -1330,29 +1317,45 @@ status_t SurfaceComposerClient::Transaction::apply(bool synchronous, bool oneWay
     sp<IBinder> applyToken = mApplyToken ? mApplyToken : getDefaultApplyToken();
 
     sp<ISurfaceComposer> sf(ComposerService::getComposerService());
+    const uint64_t transactionId = mState.mId;
     TransactionState state = std::move(mState);
     status_t binderStatus = sf->setTransactionState(std::move(state), applyToken);
 
     if (mLogCallPoints) {
         ALOG(LOG_DEBUG, LOG_SURFACE_CONTROL_REGISTRY, "Transaction %" PRIu64 " applied",
-             mState.mId);
+             transactionId);
     }
 
     if (binderStatus != OK) {
-        for (const auto& bufferState : bufferStatesToRelease) {
-            releaseBufferIfOverwriting(bufferState);
+        if (mMayContainBuffer) {
+            for (const auto& composerState : state.mComposerStates) {
+                if (composerState.state.what & layer_state_t::eBufferChanged) {
+                    releaseBufferIfOverwriting(composerState.state);
+                }
+            }
         }
-        if (mTransactionCompletedListener && !callbackIdsToRemove.empty()) {
-            auto callbacks =
-                    mTransactionCompletedListener->popCallbackFunctions(callbackIdsToRemove);
-            if (!callbacks.empty()) {
-                SurfaceComposerClient::getDefault()->mReleaseCallbackThread.addCallback(
-                        [callbacks = std::move(callbacks)]() {
-                            std::vector<SurfaceControlStats> emptyStats;
-                            for (const auto& callback : callbacks) {
-                                callback(-1 /* latchTime */, Fence::NO_FENCE, emptyStats);
-                            }
-                        });
+        if (mTransactionCompletedListener && !mListenerCallbacks.empty()) {
+            std::unordered_set<CallbackId, CallbackIdHash> callbackIdsToRemove;
+            const sp<IBinder> localListener = IInterface::asBinder(mTransactionCompletedListener);
+            for (const auto& [listener, callbackInfo] : mListenerCallbacks) {
+                if (IInterface::asBinder(listener) != localListener) {
+                    continue;
+                }
+                callbackIdsToRemove.insert(callbackInfo.callbackIds.begin(),
+                                           callbackInfo.callbackIds.end());
+            }
+            if (!callbackIdsToRemove.empty()) {
+                auto callbacks =
+                        mTransactionCompletedListener->popCallbackFunctions(callbackIdsToRemove);
+                if (!callbacks.empty()) {
+                    SurfaceComposerClient::getDefault()->mReleaseCallbackThread.addCallback(
+                            [callbacks = std::move(callbacks)]() {
+                                std::vector<SurfaceControlStats> emptyStats;
+                                for (const auto& callback : callbacks) {
+                                    callback(-1 /* latchTime */, Fence::NO_FENCE, emptyStats);
+                                }
+                            });
+                }
             }
         }
     }
