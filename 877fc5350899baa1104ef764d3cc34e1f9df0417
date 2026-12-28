@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "aa7df001_59d46191",
+        "filename": "libs/gui/SurfaceComposerClient.cpp",
+        "patchSetId": 2
+      },
+      "lineNbr": 1331,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-28T16:32:19Z",
+      "side": 1,
+      "message": "此处存在 C++ use-after-move：第 1322 行已通过 `sf-\u003esetTransactionState(std::move(state), applyToken)` 移动了 `state`，在 `binderStatus !\u003d OK` 分支中继续遍历 `state.mComposerStates` 会访问 moved-from 对象（当 `setTransactionState` 按值接收或内部移动消费 `state` 时，`state.mComposerStates` 将为空，导致失败事务的 GraphicBuffer 无法通过 `releaseBufferIfOverwriting` 释放，并触发 `bugprone-use-after-move`）。建议在移动前保留需要释放的 buffer 状态/引用，或仅在不发生所有权转移的接口前提下避免对 `state` 执行 `std::move`。",
+      "revId": "877fc5350899baa1104ef764d3cc34e1f9df0417",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
