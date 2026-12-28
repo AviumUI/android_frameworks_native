@@ -486,12 +486,15 @@ void BLASTBufferQueue::releaseBufferCallbackLocked(
     // to the buffer queue. This will prevent higher latency when we are running
     // on a lower refresh rate than the max supported. We only do that for EGL
     // clients as others don't care about latency
-    const auto it = mSubmitted.find(id);
-    const bool isEGL = it != mSubmitted.end() && it->second.mApi == NATIVE_WINDOW_API_EGL;
-
     if (currentMaxAcquiredBufferCount) {
         mCurrentMaxAcquiredBufferCount = *currentMaxAcquiredBufferCount;
     }
+
+    const auto it = mSubmitted.find(id);
+    if (it == mSubmitted.end()) {
+        return;
+    }
+    const bool isEGL = it->second.mApi == NATIVE_WINDOW_API_EGL;
 
     const uint32_t numPendingBuffersToHold =
             isEGL ? std::max(0, mMaxAcquiredBuffers - (int32_t)mCurrentMaxAcquiredBufferCount) : 0;
@@ -714,6 +717,8 @@ status_t BLASTBufferQueue::acquireNextBufferLocked(
         if (status != OK) {
             BQA_LOGE("acquireNextBufferLocked failed to apply transaction, err=%s",
                      statusToString(status).c_str());
+            releaseBuffer(releaseCallbackId, fence);
+            mCallbackCV.notify_all();
             return status;
         }
         mSurfaceControlsWithPendingCallback.push(mSurfaceControl);
