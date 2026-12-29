@@ -25,6 +25,51 @@
 
 namespace android {
 
+enum class BlurMixMode : uint8_t {
+    None = 0,
+    SrcOver = 1,
+    Luminosity = 2,
+    PlusLighter = 3,
+    PlusDarker = 4,
+    ColorDodge = 5,
+    Multiply = 6,
+    SoftLight = 7,
+    Screen = 8,
+    Overlay = 9,
+};
+
+struct BlurMaterial {
+    // Adaptive vibrance multiplier override. <= 0.0f uses the system optical enhancement default.
+    float vibrance = 0.0f;
+    // Dynamic range compression curve in [-1.0, 1.0].
+    // > 0.0 lifts shadows and softens highlights (light frosted glass);
+    // < 0.0 compresses harsh bright peaks (dark frosted glass).
+    float luminanceCurve = 0.0f;
+    // Up to two ordered color-blending layers composited directly over the blurred backdrop
+    // in a single RenderEngine pass. Colors are packed ARGB8888 (0xAARRGGBB).
+    uint32_t mixColor1 = 0;
+    uint8_t mixMode1 = static_cast<uint8_t>(BlurMixMode::None);
+    uint32_t mixColor2 = 0;
+    uint8_t mixMode2 = static_cast<uint8_t>(BlurMixMode::None);
+
+    inline bool hasCustomMix() const {
+        return (mixMode1 != static_cast<uint8_t>(BlurMixMode::None) && ((mixColor1 >> 24) != 0)) ||
+                (mixMode2 != static_cast<uint8_t>(BlurMixMode::None) && ((mixColor2 >> 24) != 0));
+    }
+
+    inline bool hasOverrides() const {
+        return vibrance > 0.0f || luminanceCurve != 0.0f || hasCustomMix();
+    }
+
+    inline bool operator==(const BlurMaterial& other) const {
+        return vibrance == other.vibrance && luminanceCurve == other.luminanceCurve &&
+                mixColor1 == other.mixColor1 && mixMode1 == other.mixMode1 &&
+                mixColor2 == other.mixColor2 && mixMode2 == other.mixMode2;
+    }
+
+    inline bool operator!=(const BlurMaterial& other) const { return !(*this == other); }
+};
+
 struct BlurRegion {
     uint32_t blurRadius;
     float cornerRadiusTLX;
@@ -41,6 +86,7 @@ struct BlurRegion {
     int right;
     int bottom;
     std::vector<uint8_t> pathData;
+    BlurMaterial material = {};
 
     inline bool operator==(const BlurRegion& other) const {
         return blurRadius == other.blurRadius && cornerRadiusTLX == other.cornerRadiusTLX &&
@@ -52,7 +98,8 @@ struct BlurRegion {
                 cornerRadiusBRX == other.cornerRadiusBRX &&
                 cornerRadiusBRY == other.cornerRadiusBRY && alpha == other.alpha &&
                 left == other.left && top == other.top && right == other.right &&
-                bottom == other.bottom && pathData == other.pathData;
+                bottom == other.bottom && pathData == other.pathData &&
+                material == other.material;
     }
 
     inline bool operator!=(const BlurRegion& other) const { return !(*this == other); }
@@ -84,6 +131,16 @@ static inline void PrintTo(const BlurRegion& blurRegion, ::std::ostream* os,
     *os << newline << ".right = " << blurRegion.right;
     *os << newline << ".bottom = " << blurRegion.bottom;
     *os << newline << ".pathDataSize = " << blurRegion.pathData.size();
+    if (blurRegion.material.hasOverrides()) {
+        *os << newline << ".material.vibrance = " << blurRegion.material.vibrance;
+        *os << newline << ".material.luminanceCurve = " << blurRegion.material.luminanceCurve;
+        *os << newline << ".material.mixColor1 = " << blurRegion.material.mixColor1;
+        *os << newline << ".material.mixMode1 = "
+            << static_cast<uint32_t>(blurRegion.material.mixMode1);
+        *os << newline << ".material.mixColor2 = " << blurRegion.material.mixColor2;
+        *os << newline << ".material.mixMode2 = "
+            << static_cast<uint32_t>(blurRegion.material.mixMode2);
+    }
     *os << IndentedNewline(currentIndent) << "}";
 }
 
@@ -100,6 +157,15 @@ inline float convertBlurSigmaToKernelRadius(float sigma) {
 
 namespace std {
 template <>
+struct hash<android::BlurMaterial> {
+    size_t operator()(const android::BlurMaterial& material) const {
+        return android::hashCombine(material.vibrance, material.luminanceCurve,
+                                    material.mixColor1, material.mixMode1,
+                                    material.mixColor2, material.mixMode2);
+    }
+};
+
+template <>
 struct hash<android::BlurRegion> {
     size_t operator()(const android::BlurRegion& region) const {
         std::string_view sv(reinterpret_cast<const char*>(region.pathData.data()),
@@ -109,7 +175,8 @@ struct hash<android::BlurRegion> {
                                     region.cornerRadiusTRY, region.cornerRadiusBLX,
                                     region.cornerRadiusBLY, region.cornerRadiusBRX,
                                     region.cornerRadiusBRY, region.alpha, region.left, region.top,
-                                    region.right, region.bottom, std::hash<std::string_view>{}(sv));
+                                    region.right, region.bottom, std::hash<std::string_view>{}(sv),
+                                    std::hash<android::BlurMaterial>{}(region.material));
     }
 };
 } // namespace std

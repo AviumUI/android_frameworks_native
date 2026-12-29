@@ -17,9 +17,11 @@
 #pragma once
 
 #include <SkCanvas.h>
+#include <SkM44.h>
 #include <SkImage.h>
 #include <SkRuntimeEffect.h>
 #include <SkSurface.h>
+#include <ui/BlurRegion.h>
 
 #include "../compat/SkiaGpuContext.h"
 #include "LayerSwapChain.h"
@@ -38,7 +40,7 @@ public:
     // Downsample scale factor used to improve performance
     static constexpr float kInverseInputScale = 1.0f / kInputScale;
 
-    explicit BlurFilter(RuntimeEffectManager& effectManager, float maxCrossFadeRadius = 10.0f);
+    explicit BlurFilter(RuntimeEffectManager& effectManager, float maxCrossFadeRadius = 4.0f);
     virtual ~BlurFilter(){}
 
     // Execute blur, saving it to a TEMPORARY texture. WARNING: the returned SkImage is only
@@ -51,6 +53,28 @@ public:
                                                   const SkRect& blurRect,
                                                   LayerSwapChain* swapChain = nullptr) const = 0;
 
+    virtual sk_sp<SkImage> generateTemporaryImageWithSnapshots(
+            SkiaGpuContext* context, const DisplaySettings& display, const uint32_t radius,
+            const sk_sp<SkImage> blurInput, const SkRect& blurRect, LayerSwapChain* swapChain,
+            sk_sp<SkImage>* /* outQuarterResSnapshot */,
+            sk_sp<SkImage>* /* outHalfResSnapshot */) const {
+        return generateTemporaryImage(context, display, radius, blurInput, blurRect, swapChain);
+    }
+
+    virtual sk_sp<SkImage> generateTemporaryImageFromQuarterRes(
+            SkiaGpuContext* /* context */, const DisplaySettings& /* display */,
+            const uint32_t /* radius */, const sk_sp<SkImage>& /* quarterResInput */,
+            const SkRect& /* blurRect */) const {
+        return nullptr;
+    }
+
+    virtual sk_sp<SkImage> generateTemporaryImageFromHalfRes(
+            SkiaGpuContext* /* context */, const DisplaySettings& /* display */,
+            const uint32_t /* radius */, const sk_sp<SkImage>& /* halfResInput */,
+            const SkRect& /* blurRect */) const {
+        return nullptr;
+    }
+
     /**
      * Draw the blurred content (from the generate method) into the canvas.
      * @param canvas is the destination/output for the blur
@@ -61,14 +85,28 @@ public:
      * @param blurredImage down-sampled blurred content that was produced by the generate() method
      * @param input original unblurred input that is used to crossfade with the blurredImage
      */
+    // Applies heavy optical glass material grading (vibrance, sRGB energy recovery, HSV
+    // brightness-scope clamp, and 2-layer blend) directly onto the low-resolution blurred
+    // surface (~1/4x or ~1/8x, cutting full-screen fragment ALU by 94-98%) and returns an
+    // independent snapshot suitable for zero-copy persistent blur caching.
+    sk_sp<SkImage> applyMaterialLowRes(SkiaGpuContext* context, sk_sp<SkImage> blurredImage,
+                                       const SkRect& blurRect, const uint32_t blurRadius,
+                                       const BlurMaterial& material) const;
+
     void drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha, const SkRect& blurRect,
-                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
+                                sk_sp<SkImage> blurredImage, sk_sp<SkImage> input,
+                                const BlurMaterial& material = {},
+                                const bool isCachedFrame = false,
+                                const bool materialPreApplied = false);
 
     void drawBlurRegion(SkCanvas* canvas, const SkPath& effectRegion, const uint32_t blurRadius,
                         const float zoomScale, const float blurAlpha, const SkRect& blurRect,
-                        sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
+                        sk_sp<SkImage> blurredImage, sk_sp<SkImage> input,
+                        const BlurMaterial& material = {},
+                        const bool isCachedFrame = false,
+                        const bool materialPreApplied = false);
 
     float getMaxCrossFadeRadius() const;
 
@@ -87,9 +125,20 @@ public:
     virtual bool supportsPipelining() const { return false; }
 
 private:
+    struct OpticalEnhanceConfig {
+        bool enabled = true;
+        float vibrance = 1.28f;
+        float lumaLift = 0.032f;
+        float ditherAmp = 0.64f / 255.0f;
+    };
+
+    OpticalEnhanceConfig getOpticalEnhanceConfig() const;
+
     SkPaint setupBlurPaint(SkCanvas* canvas, const uint32_t blurRadius, const float zoomScale,
                            const float blurAlpha, const SkRect& blurRect,
-                           sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
+                           sk_sp<SkImage> blurredImage, sk_sp<SkImage> input,
+                           const BlurMaterial& material, const bool isCachedFrame,
+                           const bool materialPreApplied);
 
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
     // image, up to this radius.
@@ -97,6 +146,19 @@ private:
 
     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
     const sk_sp<SkRuntimeEffect> mMixEffect;
+
+    // Single-pass optical enhancement and material blending shaders (vibrance, sRGB energy
+    // recovery, luminance curve, Luminosity/PlusL/PlusD/ColorDodge/Multiply/SoftLight/Screen
+    // backdrop color blending, and IGN anti-banding micro-dither).
+    const sk_sp<SkRuntimeEffect> mEnhanceEffect;
+    const sk_sp<SkRuntimeEffect> mMixEnhanceEffect;
+    const sk_sp<SkRuntimeEffect> mLowResMaterialEffect;
+    const sk_sp<SkRuntimeEffect> mFastUpsampleEffect;
+
+    mutable int64_t mLastConfigCheckNs = 0;
+    mutable OpticalEnhanceConfig mCachedConfig;
+    mutable uint32_t mDitherFrameCounter = 0;
+    mutable SkV2 mLastDitherPhase = {0.0f, 0.0f};
 };
 
 } // namespace skia

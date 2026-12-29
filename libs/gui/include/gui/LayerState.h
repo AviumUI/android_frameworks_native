@@ -208,7 +208,7 @@ struct TransparencyVerificationRequest : public Parcelable {
  * Used to communicate layer information between SurfaceFlinger and its clients.
  */
 struct layer_state_t {
-    using LayerChangedSet = BitSet<69>;
+    using LayerChangedSet = BitSet<70>;
 
     enum Permission {
         ACCESS_SURFACE_FLINGER = 0x1,
@@ -318,6 +318,7 @@ struct layer_state_t {
     static constexpr auto eSurfaceControlsToVerifyTransparencyChanged = LayerChangedSet{66};
     static constexpr auto eFocusGroupChanged = LayerChangedSet{67};
     static constexpr auto eParentTokenChanged = LayerChangedSet{68};
+    static constexpr auto eBackgroundBlurMaterialChanged = LayerChangedSet{69};
     // When adding a change flag, update LayerChangedSet to reflect new size requirement
 
     layer_state_t();
@@ -362,7 +363,8 @@ struct layer_state_t {
             layer_state_t::eAlphaChanged | layer_state_t::eAutoRefreshChanged |
             layer_state_t::eBackgroundBlurRadiusChanged |
             layer_state_t::eBlurThrottlingTargetFpsChanged |
-            layer_state_t::eBackgroundBlurScaleChanged | layer_state_t::eBackgroundColorChanged |
+            layer_state_t::eBackgroundBlurScaleChanged |
+            layer_state_t::eBackgroundBlurMaterialChanged | layer_state_t::eBackgroundColorChanged |
             layer_state_t::eBlurRegionsChanged | layer_state_t::eColorChanged |
             layer_state_t::eColorSpaceAgnosticChanged | layer_state_t::eColorTransformChanged |
             layer_state_t::eCornerRadiusChanged | layer_state_t::eDimmingEnabledChanged |
@@ -382,7 +384,8 @@ struct layer_state_t {
     static constexpr auto AFFECTS_CHILDREN = layer_state_t::GEOMETRY_CHANGES |
             layer_state_t::HIERARCHY_CHANGES | layer_state_t::eAlphaChanged |
             layer_state_t::eBackgroundBlurRadiusChanged |
-            layer_state_t::eBackgroundBlurScaleChanged | layer_state_t::eBlurRegionsChanged |
+            layer_state_t::eBackgroundBlurScaleChanged |
+            layer_state_t::eBackgroundBlurMaterialChanged | layer_state_t::eBlurRegionsChanged |
             layer_state_t::eColorTransformChanged | layer_state_t::eCornerRadiusChanged |
             layer_state_t::eFlagsChanged | layer_state_t::eTrustedOverlayChanged |
             layer_state_t::eFrameRateChanged | layer_state_t::eFrameRateCategoryChanged |
@@ -405,7 +408,8 @@ struct layer_state_t {
 
     // Changes that force GPU composition.
     static constexpr auto COMPOSITION_EFFECTS = layer_state_t::eBackgroundBlurRadiusChanged |
-            layer_state_t::eBackgroundBlurScaleChanged | layer_state_t::eBlurRegionsChanged |
+            layer_state_t::eBackgroundBlurScaleChanged |
+            layer_state_t::eBackgroundBlurMaterialChanged | layer_state_t::eBlurRegionsChanged |
             layer_state_t::eCornerRadiusChanged | layer_state_t::eShadowRadiusChanged |
             layer_state_t::eStretchChanged | layer_state_t::eBorderSettingsChanged |
             layer_state_t::eBoxShadowSettingsChanged;
@@ -478,6 +482,7 @@ struct layer_state_t {
     uint32_t backgroundBlurRadius;
     int32_t blurThrottlingTargetFps = 0;
     float backgroundBlurScale;
+    BlurMaterial backgroundBlurMaterial;
 
     half4 color;
 
