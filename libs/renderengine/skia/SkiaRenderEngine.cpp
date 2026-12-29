@@ -118,7 +118,7 @@ namespace skia {
 namespace {
 
 using namespace std::chrono_literals;
-static constexpr std::chrono::nanoseconds kBlurCacheTimeout = 100ms;
+static constexpr std::chrono::nanoseconds kBlurCacheTimeout = 2000ms;
 static constexpr std::size_t kMaxBlurCacheSize = 50;
 
 static inline SkRect getSkRect(const android::FloatRect& rect) {
@@ -398,6 +398,8 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     mTextureCache.clear();
     mActiveBlurSwapChains.clear();
     mPersistentBlurCache.clear();
+    mQuarterResBlurInputCache = {};
+    mHalfResBlurInputCache = {};
 
     // Leftover textures may hold refs to backend-specific Skia contexts, which must be released
     // before ~SkiaGpuContext is called.
@@ -704,12 +706,23 @@ void SkiaRenderEngine::cleanupPostRender() {
     std::lock_guard<std::mutex> lock(mRenderingMutex);
     mTextureCleanupMgr.cleanup();
 
-    if (FlagManager::getInstance().lower_blur_fps()) {
+    if (!mPersistentBlurCache.empty() || mQuarterResBlurInputCache.image ||
+        mHalfResBlurInputCache.image) {
         nsecs_t currentTime = systemTime(CLOCK_MONOTONIC);
-        // Remove stale entries that have exceeded the timeout threshold.
+        // Evict entries only when unused for kBlurCacheTimeout (2s) so actively displayed static
+        // blurs remain cached at 0 GPU pass cost until content behind them changes.
         std::erase_if(mPersistentBlurCache, [&](const auto& entry) {
-            return currentTime - entry.second.lastUpdateTimestamp > kBlurCacheTimeout.count();
+            return currentTime - entry.second.lastAccessTimestamp > kBlurCacheTimeout.count();
         });
+        if (mQuarterResBlurInputCache.image &&
+            currentTime - mQuarterResBlurInputCache.lastAccessTimestamp >
+                    kBlurCacheTimeout.count()) {
+            mQuarterResBlurInputCache = {};
+        }
+        if (mHalfResBlurInputCache.image &&
+            currentTime - mHalfResBlurInputCache.lastAccessTimestamp > kBlurCacheTimeout.count()) {
+            mHalfResBlurInputCache = {};
+        }
     }
 
     // Check each context's cache management policy, cleaning up any cached resources that have not
@@ -1389,7 +1402,154 @@ void SkiaRenderEngine::drawLayersInternal(
         }
     }
 
+    // Refresh dirty-skip property at most once every 500ms (zero per-frame overhead).
+    if (mLastBlurDirtySkipCheckNs == 0 ||
+        (currentTime - mLastBlurDirtySkipCheckNs) >= 500LL * 1000LL * 1000LL) {
+        mLastBlurDirtySkipCheckNs = currentTime;
+        mBlurDirtySkipEnabled = base::GetBoolProperty("persist.sys.avium.blur.dirty_skip", true);
+    }
+
+    // Track exact content hash of all layers below the current Z-order so static backgrounds
+    // behind open blur windows (Shade, Dialogs, Folders) skip all Kawase passes completely.
+    const auto computeDisplayBaseHash = [&]() -> size_t {
+        return android::hashCombine(display.outputDataspace, display.colorTransform[0][0],
+                                    display.colorTransform[1][1], display.colorTransform[2][2],
+                                    display.colorTransform[3][0], display.colorTransform[3][1],
+                                    display.colorTransform[3][2]);
+    };
+    const auto combineBehindLayerHash = [](size_t& hash, bool& canSkip, const LayerSettings& l) {
+        const uint64_t bufId = l.source.buffer.buffer ? l.source.buffer.buffer->getId() : 0;
+        // Omit raw fence pointer address (SurfaceFlinger may wrap/replace Fence instances
+        // across frames even when the underlying GraphicBuffer ID and frameId are static).
+        if (l.source.buffer.buffer && l.uniqueLayerId == 0) {
+            canSkip = false;
+        }
+        const auto& b = l.geometry.boundaries;
+        const auto& m = l.geometry.positionTransform;
+        hash = android::hashCombine(
+                hash, l.uniqueLayerId, bufId, l.renderCommandBufferFrameId,
+                static_cast<float>(l.alpha), static_cast<float>(l.source.solidColor.r),
+                static_cast<float>(l.source.solidColor.g),
+                static_cast<float>(l.source.solidColor.b), b.left, b.top, b.right, b.bottom,
+                m[0][0], m[1][1], m[3][0], m[3][1], l.backgroundBlurRadius,
+                l.blurRegions.size(), l.sourceDataspace);
+    };
+    const auto computeMaterialHash = [](const BlurMaterial& mat) -> uint64_t {
+        uint32_t vibBits = 0;
+        uint32_t lumBits = 0;
+        std::memcpy(&vibBits, &mat.vibrance, sizeof(vibBits));
+        std::memcpy(&lumBits, &mat.luminanceCurve, sizeof(lumBits));
+        uint64_t h = static_cast<uint64_t>(mat.mixColor1) |
+                (static_cast<uint64_t>(mat.mixColor2) << 32);
+        h ^= static_cast<uint64_t>(vibBits) * 0x9e3779b97f4a7c15ULL;
+        h ^= (static_cast<uint64_t>(lumBits) << 17) ^
+                (static_cast<uint64_t>(mat.mixMode1) << 5) ^
+                (static_cast<uint64_t>(mat.mixMode2) << 11);
+        return h;
+    };
+    const auto findPersistentBlurCacheEntry = [&](uint32_t uniqueLayerId, uint32_t radius,
+                                                  uint64_t matHash, const SkRect& rect,
+                                                  size_t contentHash,
+                                                  bool allowStaticMatch) -> CachedBlurData* {
+        BlurCacheKey exactKey{display.namePlusId, uniqueLayerId, radius, matHash};
+        auto it = mPersistentBlurCache.find(exactKey);
+        if (it != mPersistentBlurCache.end() && it->second.blurRect == rect) {
+            return &it->second;
+        }
+        // SurfaceFlinger CachedSet flattener passes an empty display.namePlusId and
+        // skipBlurTracking=true; allow read-only reuse of the main display's exact static entry.
+        if (allowStaticMatch && (display.namePlusId.empty() || display.skipBlurTracking)) {
+            for (auto& kv : mPersistentBlurCache) {
+                if (kv.first.uniqueLayerId == uniqueLayerId && kv.first.blurRadius == radius &&
+                    kv.first.materialHash == matHash && kv.second.blurRect == rect &&
+                    kv.second.hasValidBehindHash && kv.second.behindContentHash == contentHash) {
+                    return &kv.second;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // Pre-scan for a single full-screen opaque blur layer over a cached static background.
+    // When hit (either exact persistent blur cache OR cached 1/4x / 1/2x downsampled input during
+    // dynamic pull-down), skip drawing all occluded behind-layers (Wallpaper + Launcher) and avoid
+    // breaking Adreno's tile render pass on dstSurface.
+    const LayerSettings* skipBehindLayersBefore = nullptr;
+    if (mBlurFilter && mBlurDirtySkipEnabled && !mInProtectedContext &&
+        !mCapture.isCaptureRunning() && blurCompositionLayer == nullptr) {
+        size_t blurLayerCount = 0;
+        const LayerSettings* candidate = nullptr;
+        for (const auto& l : layers) {
+            if (layerSamplesBehind(l, ctModifiesAlpha)) {
+                blurLayerCount++;
+                if (!candidate) candidate = &l;
+            }
+        }
+        if (blurLayerCount == 1 && candidate != nullptr && !candidate->postProcessEffect &&
+            candidate->blurRegions.empty() && candidate->alpha >= 1.0f &&
+            candidate->backgroundBlurScale >= 1.0f &&
+            candidate->backgroundBlurRadius >= mBlurFilter->getMaxCrossFadeRadius()) {
+            SkMatrix layerMat = canvas->getTotalMatrix();
+            layerMat.preConcat(getSkM44(candidate->geometry.positionTransform).asM33());
+            const auto [cBounds, cRoundRectClip] = getBoundsAndClip(
+                    candidate->geometry.boundaries, candidate->geometry.roundedCornersCrop,
+                    candidate->isOpaqueWithClientRoundedCorners
+                            ? candidate->geometry.clientDrawnCornersRadii
+                            : candidate->geometry.roundedCornersRadii);
+            const SkRect devClip = SkRect::Make(canvas->getDeviceClipBounds());
+            const SkRect mappedBounds = layerMat.mapRect(cBounds.rect());
+            if (cRoundRectClip.isEmpty() && cBounds.isRect() && mappedBounds.contains(devClip)) {
+                size_t preHash = computeDisplayBaseHash();
+                bool preCanSkip = true;
+                for (const auto& l : layers) {
+                    if (&l == candidate) break;
+                    combineBehindLayerHash(preHash, preCanSkip, l);
+                }
+                if (preCanSkip) {
+                    const uint32_t r = candidate->backgroundBlurRadius;
+                    const uint64_t mh = computeMaterialHash(candidate->backgroundBlurMaterial);
+                    const CachedBlurData* exactHit = findPersistentBlurCacheEntry(
+                            candidate->uniqueLayerId, r, mh, devClip, preHash, true);
+                    const bool persistentHit = exactHit != nullptr &&
+                            exactHit->hasValidBehindHash &&
+                            exactHit->behindContentHash == preHash;
+                    const bool qResHit = r >= 17 && mQuarterResBlurInputCache.image != nullptr &&
+                            mQuarterResBlurInputCache.behindContentHash == preHash &&
+                            mQuarterResBlurInputCache.blurRect == devClip &&
+                            mQuarterResBlurInputCache.outputDataspace == display.outputDataspace;
+                    const bool hResHit = r <= 16 && mHalfResBlurInputCache.image != nullptr &&
+                            mHalfResBlurInputCache.behindContentHash == preHash &&
+                            mHalfResBlurInputCache.blurRect == devClip &&
+                            mHalfResBlurInputCache.outputDataspace == display.outputDataspace;
+                    if (persistentHit || qResHit || hResHit) {
+                        skipBehindLayersBefore = candidate;
+                    }
+                }
+            }
+        }
+    }
+
+    size_t behindContentHash = computeDisplayBaseHash();
+    bool behindCanDirtySkip = !mInProtectedContext;
+
+    struct BehindLayerHashGuard {
+        size_t& hash;
+        bool& canSkip;
+        const LayerSettings& l;
+        const decltype(combineBehindLayerHash)& fn;
+        ~BehindLayerHashGuard() { fn(hash, canSkip, l); }
+    };
+
     for (const auto& layer : layers) {
+        BehindLayerHashGuard behindHashGuard{behindContentHash, behindCanDirtySkip, layer,
+                                             combineBehindLayerHash};
+        if (skipBehindLayersBefore != nullptr) {
+            if (&layer == skipBehindLayersBefore) {
+                skipBehindLayersBefore = nullptr;
+            } else {
+                continue;
+            }
+        }
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
         if (kPrintLayerSettings) {
@@ -1476,47 +1636,92 @@ void SkiaRenderEngine::drawLayersInternal(
 
             // TODO(b/182216890): Filter out empty layers earlier
             if (blurRect.width() > 0 && blurRect.height() > 0) {
-                // if multiple layers have blur, then we need to take a snapshot now because
-                // only the lowest layer will have blurImage populated earlier
-                if (!blurInput) {
-                    bool requiresCrossFadeWithBlurInput = false;
-                    if (!mBlurFilter->supportsPipelining()) {
-                        if (layer.backgroundBlurRadius > 0 &&
-                            layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                bool requiresCrossFadeWithBlurInput = false;
+                if (!mBlurFilter->supportsPipelining()) {
+                    if (layer.backgroundBlurRadius > 0 &&
+                        layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                        requiresCrossFadeWithBlurInput = true;
+                    }
+                    for (auto region : layer.blurRegions) {
+                        if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                             requiresCrossFadeWithBlurInput = true;
                         }
-                        for (auto region : layer.blurRegions) {
-                            if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                                requiresCrossFadeWithBlurInput = true;
-                            }
+                    }
+                }
+                // Acquire blurInput lazily so persistent-cache and quarter/half-res input cache
+                // hits never force an unnecessary Adreno tile render-pass flush on dstSurface.
+                const auto ensureBlurInput = [&]() {
+                    if (!blurInput) {
+                        if (requiresCrossFadeWithBlurInput) {
+                            blurInput = activeSurface->makeImageSnapshot();
+                        } else {
+                            blurInput = activeSurface->makeTemporaryImage();
                         }
                     }
-                    if (requiresCrossFadeWithBlurInput) {
-                        // If we require cross fading with the blur input, we need to make sure we
-                        // make a copy of the surface to the image since we will be writing to the
-                        // surface while sampling the blurInput.
-                        blurInput = activeSurface->makeImageSnapshot();
-                    } else {
-                        blurInput = activeSurface->makeTemporaryImage();
-                    }
+                };
+                if (requiresCrossFadeWithBlurInput) {
+                    ensureBlurInput();
                 }
 
                 sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
-                nsecs_t targetIntervalNs = (layer.blurThrottlingTargetFps > 0)
-                        ? static_cast<nsecs_t>(1e9f / layer.blurThrottlingTargetFps)
+                bool usedCachedBlur = false;
+                const bool cacheFeatureEnabled =
+                        mBlurDirtySkipEnabled || FlagManager::getInstance().lower_blur_fps();
+                int32_t effectiveTargetFps = layer.blurThrottlingTargetFps;
+                if (effectiveTargetFps <= 0 && mBlurDirtySkipEnabled &&
+                    primaryBlurLayerId.has_value() && *primaryBlurLayerId != layer.uniqueLayerId) {
+                    // Cap secondary concurrent blur layers to 24fps (ColorOS priority budgeting).
+                    effectiveTargetFps = 24;
+                }
+                nsecs_t targetIntervalNs = (effectiveTargetFps > 0)
+                        ? static_cast<nsecs_t>(1e9f / effectiveTargetFps)
                         : 0;
 
-                const auto generateBlurredImage = [&](uint32_t radius) -> sk_sp<SkImage> {
-                    // Reuse the cached blur result if the layer has blur throttling enabled and the
-                    // cache is still valid.
-                    BlurCacheKey key(display.namePlusId, layer.uniqueLayerId, radius);
-                    if (layer.blurThrottlingTargetFps > 0 &&
-                        isBlurCacheValid(key, blurRect, currentTime, targetIntervalNs) &&
-                        FlagManager::getInstance().lower_blur_fps()) {
-                        SFTRACE_FORMAT("BlurCache Hit, uniqueLayerId: %u, BlurRadius: %u",
-                                       layer.uniqueLayerId, radius);
-                        return mPersistentBlurCache[key].image;
+                const auto generateBlurredImage = [&](uint32_t radius,
+                                                      const BlurMaterial* preBakeMaterial,
+                                                      bool& outMaterialPreApplied) -> sk_sp<SkImage> {
+                    const uint64_t matHash =
+                            preBakeMaterial ? computeMaterialHash(*preBakeMaterial) : 0ULL;
+                    BlurCacheKey key{display.namePlusId, layer.uniqueLayerId, radius, matHash};
+                    if (cacheFeatureEnabled) {
+                        CachedBlurData* cached = findPersistentBlurCacheEntry(
+                                layer.uniqueLayerId, radius, matHash, blurRect, behindContentHash,
+                                mBlurDirtySkipEnabled && behindCanDirtySkip);
+                        if (cached != nullptr) {
+                            // 1. Behind-Layer Dirty Skip: zero GPU blur passes when all underlying
+                            //    layers are unchanged (exact bufferId/frameId/geometry match).
+                            const bool staticBehindHit = mBlurDirtySkipEnabled &&
+                                    behindCanDirtySkip && cached->hasValidBehindHash &&
+                                    cached->behindContentHash == behindContentHash;
+                            // 2. FPS Throttling hit for live video/animations behind settled panels.
+                            const bool throttledHit = effectiveTargetFps > 0 &&
+                                    (currentTime - cached->lastUpdateTimestamp) < targetIntervalNs;
+                            if (staticBehindHit || throttledHit) {
+                                SFTRACE_FORMAT(
+                                        "BlurCache Hit (%s), uniqueLayerId: %u, BlurRadius: %u",
+                                        staticBehindHit ? "dirty_skip" : "throttled",
+                                        layer.uniqueLayerId, radius);
+                                cached->lastAccessTimestamp = currentTime;
+                                usedCachedBlur = true;
+                                outMaterialPreApplied = cached->materialPreApplied;
+                                return cached->image;
+                            }
+                        }
                     }
+                    usedCachedBlur = false;
+                    outMaterialPreApplied = false;
+
+                    // Track radius stability to avoid wasting RT copies on transient animation frames.
+                    auto& stability = mBlurStabilityMap[layer.uniqueLayerId];
+                    if (stability.first == radius) {
+                        if (stability.second < 255) {
+                            stability.second++;
+                        }
+                    } else {
+                        stability.first = radius;
+                        stability.second = 1;
+                    }
+                    const bool isRadiusStable = stability.second >= 2;
 
                     SFTRACE_FORMAT("BlurCache Miss, uniqueLayerId: %u, BlurRadius: %u",
                                    layer.uniqueLayerId, radius);
@@ -1576,37 +1781,106 @@ void SkiaRenderEngine::drawLayersInternal(
                             }
                         }
                     }
-                    // Result is only valid until the next call to generateTemporaryImage (for a
-                    // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
-                    // invocations have been made for a particular blurred SkImage.
-                    sk_sp<SkImage> blurredImage =
-                            mBlurFilter->generateTemporaryImage(context, display, radius, blurInput,
-                                                                blurRect, swapChainPtr);
+                    // Fast-path for dynamic radius animations over a static background: reuse the
+                    // cached 1/4x or 1/2x downsampled input so we skip 1x full-screen reads and
+                    // avoid render-pass breaks on dstSurface.
+                    sk_sp<SkImage> blurredImage = nullptr;
+                    if (mBlurDirtySkipEnabled && behindCanDirtySkip && !mInProtectedContext &&
+                        swapChainPtr == nullptr) {
+                        if (radius >= 17 && mQuarterResBlurInputCache.image != nullptr &&
+                            mQuarterResBlurInputCache.behindContentHash == behindContentHash &&
+                            mQuarterResBlurInputCache.blurRect == blurRect &&
+                            mQuarterResBlurInputCache.outputDataspace == display.outputDataspace) {
+                            mQuarterResBlurInputCache.lastAccessTimestamp = currentTime;
+                            blurredImage = mBlurFilter->generateTemporaryImageFromQuarterRes(
+                                    context, display, radius, mQuarterResBlurInputCache.image,
+                                    blurRect);
+                        } else if (radius <= 16 && mHalfResBlurInputCache.image != nullptr &&
+                                   mHalfResBlurInputCache.behindContentHash == behindContentHash &&
+                                   mHalfResBlurInputCache.blurRect == blurRect &&
+                                   mHalfResBlurInputCache.outputDataspace ==
+                                           display.outputDataspace) {
+                            mHalfResBlurInputCache.lastAccessTimestamp = currentTime;
+                            blurredImage = mBlurFilter->generateTemporaryImageFromHalfRes(
+                                    context, display, radius, mHalfResBlurInputCache.image,
+                                    blurRect);
+                        }
+                    }
+                    if (!blurredImage) {
+                        ensureBlurInput();
+                        sk_sp<SkImage> newQuarterSnapshot = nullptr;
+                        sk_sp<SkImage> newHalfSnapshot = nullptr;
+                        const bool captureInputSnapshots = mBlurDirtySkipEnabled &&
+                                behindCanDirtySkip && !mInProtectedContext &&
+                                !display.skipBlurTracking && swapChainPtr == nullptr;
+                        blurredImage = mBlurFilter->generateTemporaryImageWithSnapshots(
+                                context, display, radius, blurInput, blurRect, swapChainPtr,
+                                captureInputSnapshots ? &newQuarterSnapshot : nullptr,
+                                captureInputSnapshots ? &newHalfSnapshot : nullptr);
+                        if (newQuarterSnapshot) {
+                            mQuarterResBlurInputCache = {currentTime, std::move(newQuarterSnapshot),
+                                                         blurRect, behindContentHash,
+                                                         display.outputDataspace};
+                        }
+                        if (newHalfSnapshot) {
+                            mHalfResBlurInputCache = {currentTime, std::move(newHalfSnapshot),
+                                                      blurRect, behindContentHash,
+                                                      display.outputDataspace};
+                        }
+                    }
 
-                    if (layer.blurThrottlingTargetFps > 0 &&
-                        FlagManager::getInstance().lower_blur_fps() &&
+                    // Offload heavy optical glass grading (vibrance, HSV clamp, 2-layer mix) to
+                    // the low-res blurred surface (~1/8x or 1/4x), cutting 1x full-screen ALU by
+                    // 94-98% and producing a self-owned snapshot that can be cached zero-copy.
+                    bool ownSnapshot = false;
+                    if (preBakeMaterial && !mInProtectedContext) {
+                        if (sk_sp<SkImage> graded = mBlurFilter->applyMaterialLowRes(
+                                    context, blurredImage, blurRect, radius, *preBakeMaterial)) {
+                            blurredImage = std::move(graded);
+                            outMaterialPreApplied = true;
+                            ownSnapshot = true;
+                        }
+                    }
+
+                    const bool shouldStoreCache = cacheFeatureEnabled && !mInProtectedContext &&
+                            !display.skipBlurTracking &&
+                            ((mBlurDirtySkipEnabled && behindCanDirtySkip && isRadiusStable) ||
+                             effectiveTargetFps > 0);
+                    if (shouldStoreCache &&
                         (mPersistentBlurCache.find(key) != mPersistentBlurCache.end() ||
                          mPersistentBlurCache.size() < kMaxBlurCacheSize)) {
-                        // Must create a new render target and copy the blurred image into it
-                        // before caching.
-                        if (sk_sp<SkSurface> cacheSurface =
-                                    context->createRenderTarget(blurredImage->imageInfo(),
-                                                                "PersistentBlurCacheSnapshot")) {
+                        sk_sp<SkImage> cachedImage = nullptr;
+                        if (ownSnapshot) {
+                            cachedImage = blurredImage;
+                        } else if (sk_sp<SkSurface> cacheSurface = context->createRenderTarget(
+                                           blurredImage->imageInfo(),
+                                           "PersistentBlurCacheSnapshot")) {
                             cacheSurface->getCanvas()->drawImage(blurredImage, 0, 0);
-                            sk_sp<SkImage> cachedImage = cacheSurface->makeImageSnapshot();
-                            mPersistentBlurCache[key] = {currentTime, cachedImage, blurRect};
+                            cachedImage = cacheSurface->makeImageSnapshot();
+                        }
+                        if (cachedImage) {
+                            mPersistentBlurCache[key] = {currentTime,          currentTime,
+                                                         cachedImage,          blurRect,
+                                                         behindContentHash,    behindCanDirtySkip,
+                                                         outMaterialPreApplied};
                         }
                     }
                     return blurredImage;
                 };
 
+                bool bgMaterialPreApplied = false;
                 if (layer.backgroundBlurRadius > 0) {
                     SFTRACE_NAME("BackgroundBlur");
-                    temporaryBlurredImage = generateBlurredImage(layer.backgroundBlurRadius);
+                    temporaryBlurredImage =
+                            generateBlurredImage(layer.backgroundBlurRadius,
+                                                 &layer.backgroundBlurMaterial,
+                                                 bgMaterialPreApplied);
 
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
-                                                temporaryBlurredImage, blurInput);
+                                                temporaryBlurredImage, blurInput,
+                                                layer.backgroundBlurMaterial, usedCachedBlur,
+                                                bgMaterialPreApplied);
                 }
 
                 if (layer.blurRegions.size()) {
@@ -1628,9 +1902,10 @@ void SkiaRenderEngine::drawLayersInternal(
                     }
 
                     const auto drawRegion =
-                            [this, canvas, &blurRect,
-                             &blurInput](const sk_sp<SkImage>& temporaryBlurredImage,
-                                         const BlurRegion& region) {
+                            [this, canvas, &blurRect, &blurInput,
+                             &usedCachedBlur](const sk_sp<SkImage>& temporaryBlurredImage,
+                                              const BlurRegion& region,
+                                              const bool regionMaterialPreApplied) {
                                 if (FlagManager::getInstance().blur_outline_regions() &&
                                     !region.pathData.empty()) {
                                     auto optPath = SkPath::ReadFromMemory(region.pathData.data(),
@@ -1641,35 +1916,62 @@ void SkiaRenderEngine::drawLayersInternal(
                                                                     region.blurRadius, 1.0f,
                                                                     region.alpha, blurRect,
                                                                     temporaryBlurredImage,
-                                                                    blurInput);
+                                                                    blurInput, region.material,
+                                                                    usedCachedBlur,
+                                                                    regionMaterialPreApplied);
                                     }
                                 } else {
                                     mBlurFilter->drawBlurRegion(canvas, getBlurRRect(region),
                                                                 region.blurRadius, 1.0f,
                                                                 region.alpha, blurRect,
-                                                                temporaryBlurredImage, blurInput);
+                                                                temporaryBlurredImage, blurInput,
+                                                                region.material, usedCachedBlur,
+                                                                regionMaterialPreApplied);
                                 }
                             };
 
-                    // Reuse existing temporaryBlurredImage from background blur for any regions
-                    // with the same blur radius.
+                    // Reuse existing temporaryBlurredImage from background blur only when its
+                    // baked material matches every region at that radius (or was not pre-baked).
                     if (temporaryBlurredImage != nullptr &&
                         regionsPerRadius.contains(layer.backgroundBlurRadius)) {
-                        for (const BlurRegion& region :
-                             regionsPerRadius.get(layer.backgroundBlurRadius)->get()) {
-                            drawRegion(temporaryBlurredImage, region);
+                        const auto& bgRegions =
+                                regionsPerRadius.get(layer.backgroundBlurRadius)->get();
+                        bool allMatchBgMaterial = true;
+                        if (bgMaterialPreApplied) {
+                            for (const BlurRegion& region : bgRegions) {
+                                if (!(region.material == layer.backgroundBlurMaterial)) {
+                                    allMatchBgMaterial = false;
+                                    break;
+                                }
+                            }
                         }
-                        regionsPerRadius.erase(layer.backgroundBlurRadius);
+                        if (allMatchBgMaterial) {
+                            for (const BlurRegion& region : bgRegions) {
+                                drawRegion(temporaryBlurredImage, region, bgMaterialPreApplied);
+                            }
+                            regionsPerRadius.erase(layer.backgroundBlurRadius);
+                        }
                     }
 
-                    // Draw remaining regions for each blur radius.
+                    // Draw remaining regions for each blur radius, pre-baking material on low-res
+                    // whenever all regions sharing the radius share the same BlurMaterial.
                     for (const auto& [radius, regions] : regionsPerRadius) {
+                        bool uniformMaterial = !regions.empty();
+                        for (size_t ri = 1; ri < regions.size(); ++ri) {
+                            if (!(regions[ri].material == regions[0].material)) {
+                                uniformMaterial = false;
+                                break;
+                            }
+                        }
+                        bool regionMaterialPreApplied = false;
                         {
                             SFTRACE_NAME("BlurRegion");
-                            temporaryBlurredImage = generateBlurredImage(radius);
+                            temporaryBlurredImage = generateBlurredImage(
+                                    radius, uniformMaterial ? &regions[0].material : nullptr,
+                                    regionMaterialPreApplied);
                         }
                         for (const BlurRegion& region : regions) {
-                            drawRegion(temporaryBlurredImage, region);
+                            drawRegion(temporaryBlurredImage, region, regionMaterialPreApplied);
                         }
                     }
                 }

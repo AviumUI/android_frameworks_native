@@ -84,6 +84,7 @@ layer_state_t::layer_state_t()
         backgroundBlurRadius(0),
         blurThrottlingTargetFps(0),
         backgroundBlurScale{1.0f},
+        backgroundBlurMaterial{},
         color(0),
         bufferTransform(0),
         transformToDisplayInverse(false),
@@ -168,6 +169,12 @@ status_t layer_state_t::write(Parcel& output) const
     SAFE_PARCEL(output.writeUint32, backgroundBlurRadius);
     SAFE_PARCEL(output.writeInt32, blurThrottlingTargetFps);
     SAFE_PARCEL(output.writeFloat, backgroundBlurScale);
+    SAFE_PARCEL(output.writeFloat, backgroundBlurMaterial.vibrance);
+    SAFE_PARCEL(output.writeFloat, backgroundBlurMaterial.luminanceCurve);
+    SAFE_PARCEL(output.writeUint32, backgroundBlurMaterial.mixColor1);
+    SAFE_PARCEL(output.writeByte, static_cast<int8_t>(backgroundBlurMaterial.mixMode1));
+    SAFE_PARCEL(output.writeUint32, backgroundBlurMaterial.mixColor2);
+    SAFE_PARCEL(output.writeByte, static_cast<int8_t>(backgroundBlurMaterial.mixMode2));
     SAFE_PARCEL(output.writeParcelable, metadata);
     SAFE_PARCEL(output.writeFloat, bgColor.r);
     SAFE_PARCEL(output.writeFloat, bgColor.g);
@@ -213,6 +220,12 @@ status_t layer_state_t::write(Parcel& output) const
         SAFE_PARCEL(output.writeInt32, region.right);
         SAFE_PARCEL(output.writeInt32, region.bottom);
         SAFE_PARCEL(output.writeByteVector, region.pathData);
+        SAFE_PARCEL(output.writeFloat, region.material.vibrance);
+        SAFE_PARCEL(output.writeFloat, region.material.luminanceCurve);
+        SAFE_PARCEL(output.writeUint32, region.material.mixColor1);
+        SAFE_PARCEL(output.writeByte, static_cast<int8_t>(region.material.mixMode1));
+        SAFE_PARCEL(output.writeUint32, region.material.mixColor2);
+        SAFE_PARCEL(output.writeByte, static_cast<int8_t>(region.material.mixMode2));
     }
 
     SAFE_PARCEL(output.write, stretchEffect);
@@ -351,6 +364,15 @@ status_t layer_state_t::read(const Parcel& input)
     SAFE_PARCEL(input.readUint32, &backgroundBlurRadius);
     SAFE_PARCEL(input.readInt32, &blurThrottlingTargetFps);
     SAFE_PARCEL(input.readFloat, &backgroundBlurScale);
+    SAFE_PARCEL(input.readFloat, &backgroundBlurMaterial.vibrance);
+    SAFE_PARCEL(input.readFloat, &backgroundBlurMaterial.luminanceCurve);
+    SAFE_PARCEL(input.readUint32, &backgroundBlurMaterial.mixColor1);
+    int8_t tmpMixMode = 0;
+    SAFE_PARCEL(input.readByte, &tmpMixMode);
+    backgroundBlurMaterial.mixMode1 = static_cast<uint8_t>(tmpMixMode);
+    SAFE_PARCEL(input.readUint32, &backgroundBlurMaterial.mixColor2);
+    SAFE_PARCEL(input.readByte, &tmpMixMode);
+    backgroundBlurMaterial.mixMode2 = static_cast<uint8_t>(tmpMixMode);
     SAFE_PARCEL(input.readParcelable, &metadata);
 
     SAFE_PARCEL(input.readFloat, &tmpFloat);
@@ -412,6 +434,15 @@ status_t layer_state_t::read(const Parcel& input)
         SAFE_PARCEL(input.readInt32, &region.right);
         SAFE_PARCEL(input.readInt32, &region.bottom);
         SAFE_PARCEL(input.readByteVector, &region.pathData);
+        SAFE_PARCEL(input.readFloat, &region.material.vibrance);
+        SAFE_PARCEL(input.readFloat, &region.material.luminanceCurve);
+        SAFE_PARCEL(input.readUint32, &region.material.mixColor1);
+        int8_t regionMixMode = 0;
+        SAFE_PARCEL(input.readByte, &regionMixMode);
+        region.material.mixMode1 = static_cast<uint8_t>(regionMixMode);
+        SAFE_PARCEL(input.readUint32, &region.material.mixColor2);
+        SAFE_PARCEL(input.readByte, &regionMixMode);
+        region.material.mixMode2 = static_cast<uint8_t>(regionMixMode);
         blurRegions.push_back(region);
     }
 
@@ -776,6 +807,10 @@ void layer_state_t::merge(const layer_state_t& other) {
         what |= eBackgroundBlurScaleChanged;
         backgroundBlurScale = other.backgroundBlurScale;
     }
+    if (other.what & eBackgroundBlurMaterialChanged) {
+        what |= eBackgroundBlurMaterialChanged;
+        backgroundBlurMaterial = other.backgroundBlurMaterial;
+    }
     if (other.what & eBlurRegionsChanged) {
         what |= eBlurRegionsChanged;
         blurRegions = other.blurRegions;
@@ -1047,6 +1082,7 @@ layer_state_t::LayerChangedSet layer_state_t::diff(const layer_state_t& other) c
     CHECK_DIFF(diff, eBackgroundBlurRadiusChanged, other, backgroundBlurRadius);
     CHECK_DIFF(diff, eBlurThrottlingTargetFpsChanged, other, blurThrottlingTargetFps);
     CHECK_DIFF(diff, eBackgroundBlurScaleChanged, other, backgroundBlurScale);
+    CHECK_DIFF(diff, eBackgroundBlurMaterialChanged, other, backgroundBlurMaterial);
     if (other.what & eBlurRegionsChanged) diff |= eBlurRegionsChanged;
     if (other.what & eRelativeLayerChanged) {
         diff |= eRelativeLayerChanged;

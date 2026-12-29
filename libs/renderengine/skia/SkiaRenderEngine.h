@@ -78,12 +78,14 @@ struct BlurCacheKey {
     std::string displayId;
     uint32_t uniqueLayerId;
     uint32_t blurRadius;
+    uint64_t materialHash = 0;
 
     bool operator==(const BlurCacheKey&) const = default;
 
     struct Hash {
         std::size_t operator()(const BlurCacheKey& key) const {
-            return android::hashCombine(key.displayId, key.uniqueLayerId, key.blurRadius);
+            return android::hashCombine(key.displayId, key.uniqueLayerId, key.blurRadius,
+                                        key.materialHash);
         }
     };
 };
@@ -116,8 +118,12 @@ struct BlurSwapChainKey {
 
 struct CachedBlurData {
     nsecs_t lastUpdateTimestamp;
+    nsecs_t lastAccessTimestamp;
     sk_sp<SkImage> image;
     SkRect blurRect;
+    size_t behindContentHash = 0;
+    bool hasValidBehindHash = false;
+    bool materialPreApplied = false;
 };
 
 class SkiaRenderEngine : public RenderEngine {
@@ -361,12 +367,29 @@ private:
     std::atomic<bool> mRenderDocCaptureNextFrame;
     RenderDocUtils mRenderDoc;
 
+    struct CachedResBlurInput {
+        nsecs_t lastAccessTimestamp = 0;
+        sk_sp<SkImage> image;
+        SkRect blurRect = SkRect::MakeEmpty();
+        size_t behindContentHash = 0;
+        ui::Dataspace outputDataspace = ui::Dataspace::UNKNOWN;
+    };
+
     // Persistent blur cache, which can be used to avoid generating blurs on every frame.
     std::unordered_map<BlurCacheKey, CachedBlurData, BlurCacheKey::Hash> mPersistentBlurCache;
+    // Static-background downsampled input caches (1/4x ~0.65MB & 1/2x ~2.6MB) so dynamic radius
+    // animations over a static background skip behind-layer draws, render-pass breaks, and 1x reads.
+    CachedResBlurInput mQuarterResBlurInputCache;
+    CachedResBlurInput mHalfResBlurInputCache;
+    // Tracks per-layer (lastRadius, consecutiveStableFrames) to avoid wasting GPU RT copies on
+    // transient intermediate animation radii that will never be hit again.
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint8_t>> mBlurStabilityMap;
 
     std::unordered_map<BlurSwapChainKey, std::shared_ptr<LayerSwapChain>, BlurSwapChainKey::Hash>
             mActiveBlurSwapChains;
     std::unordered_map<std::string, uint64_t> mDisplayFrameNumbers;
+    mutable int64_t mLastBlurDirtySkipCheckNs = 0;
+    mutable bool mBlurDirtySkipEnabled = true;
     OoprRenderFuncs mOoprFuncs;
 };
 

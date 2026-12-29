@@ -25,6 +25,7 @@
 #include <SkData.h>
 #include <SkImage.h>
 #include <SkImageInfo.h>
+#include <SkM44.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
 #include <SkRect.h>
@@ -39,6 +40,9 @@
 #include <include/gpu/GpuTypes.h>
 #include <include/gpu/ganesh/SkSurfaceGanesh.h>
 #include <log/log.h>
+
+#include <algorithm>
+#include <cmath>
 
 #include <android-base/properties.h>
 #include <common/FlagManager.h>
@@ -123,6 +127,30 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_UpSampleBlurEffect(R"(
     }
 )");
 
+// Separable 9-tap hardware-bilinear 1D Gaussian (covers 17 consecutive half-res texels [-8, +8]
+// with zero skipped texels) used for low blur radii (1..16px) at 0.5x resolution so thin text and
+// icons remain strictly unimodal (zero heptagonal ring ghosting and zero mosaic).
+const SkString kEffectSource_KawaseBlurDualFilterV2_SeparableGaussianBlurEffect(R"(
+    uniform shader child;
+    uniform float2 in_axis;
+    uniform float in_w0;
+    uniform float4 in_offsets;
+    uniform float4 in_weights;
+
+    half4 main(float2 xy) {
+        half3 c = child.eval(xy).rgb * half(in_w0);
+        c += (child.eval(xy + in_axis * in_offsets.x).rgb +
+              child.eval(xy - in_axis * in_offsets.x).rgb) * half(in_weights.x);
+        c += (child.eval(xy + in_axis * in_offsets.y).rgb +
+              child.eval(xy - in_axis * in_offsets.y).rgb) * half(in_weights.y);
+        c += (child.eval(xy + in_axis * in_offsets.z).rgb +
+              child.eval(xy - in_axis * in_offsets.z).rgb) * half(in_weights.z);
+        c += (child.eval(xy + in_axis * in_offsets.w).rgb +
+              child.eval(xy - in_axis * in_offsets.w).rgb) * half(in_weights.w);
+        return half4(c, 1.0);
+    }
+)");
+
 KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManager,
                                                const SkiaCapture& capture,
                                                AutoBackendTexture::CleanupManager& cleanupMgr)
@@ -132,6 +160,8 @@ KawaseBlurDualFilterV2::KawaseBlurDualFilterV2(RuntimeEffectManager& effectManag
     mHalfResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_HalfResDownSampleBlurEffect];
     mUpSampleBlurEffect = effectManager.mKnownEffects[kKawaseBlurDualFilterV2_UpSampleBlurEffect];
+    mSeparableGaussianBlurEffect =
+            effectManager.mKnownEffects[kKawaseBlurDualFilterV2_SeparableGaussianBlurEffect];
 }
 
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
@@ -208,7 +238,7 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
 
 // Calculates the parameters for the multi-pass Kawase-like dual filtering blur.
 KawaseBlurDualFilterV2::FilterParams KawaseBlurDualFilterV2::calculateFilterParams(
-        uint32_t blurRadius) {
+        uint32_t blurRadius, int minUpsampleLevel) {
     const float radius = blurRadius * 0.57735f;
     const float filterDepth = std::min(kMaxDownscaleSurfaces - 1.0f, radius * kInputScale / 2.5f);
     const int filterPasses =
@@ -219,7 +249,9 @@ KawaseBlurDualFilterV2::FilterParams KawaseBlurDualFilterV2::calculateFilterPara
     for (int i = 0; i < filterPasses; i++) {
         const float alpha = std::min(1.0f, filterDepth - i);
         sumSquaredR += powf(powf(2.0f, i - 1) * alpha * M_SQRT2, 2.0f);
-        sumSquaredStep += powf(powf(2.0f, i) * alpha, 2.0f);
+        if (i >= minUpsampleLevel) {
+            sumSquaredStep += powf(powf(2.0f, i) * alpha, 2.0f);
+        }
     }
     float step = sqrt(std::max(0.0f, powf(radius * kInputScale, 2) - sumSquaredR) /
                       (sumSquaredStep == 0 ? 1.0f : sumSquaredStep));
@@ -230,6 +262,14 @@ KawaseBlurDualFilterV2::FilterParams KawaseBlurDualFilterV2::calculateFilterPara
 sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         SkiaGpuContext* context, const DisplaySettings& display, const uint32_t blurRadius,
         const sk_sp<SkImage> input, const SkRect& blurRect, LayerSwapChain* swapChain) const {
+    return generateTemporaryImageWithSnapshots(context, display, blurRadius, input, blurRect,
+                                               swapChain, nullptr, nullptr);
+}
+
+sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImageWithSnapshots(
+        SkiaGpuContext* context, const DisplaySettings& display, const uint32_t blurRadius,
+        const sk_sp<SkImage> input, const SkRect& blurRect, LayerSwapChain* swapChain,
+        sk_sp<SkImage>* outQuarterResSnapshot, sk_sp<SkImage>* outHalfResSnapshot) const {
     LOG_ALWAYS_FATAL_IF(input == nullptr,
                         "%s: generateTemporaryImage called with null input image!", __func__);
 
@@ -309,6 +349,35 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
             !display.skipBlurTracking && supportsPipelining();
     SFTRACE_INT("KawaseBlur_Pipelined", usesPipelinedRendering ? 1 : 0);
 
+    // High-resolution 0.5x fast-path strictly for low blur radii (0 < blurRadius <= 16):
+    // Eliminates AOSP V2's raw 1/4-res pixel block leak when filterDepth < 1.0 while avoiding
+    // expensive dual-pipeline execution at r=17..25 (at r >= 17, filterDepth >= 0.98 and the
+    // 1/4-res Dual-Kawase pyramid already executes a full smooth 1/4->1/8->1/4 pass).
+    const bool useLowRadiusHalfRes = !usesPreallocatedTextures && !usesPipelinedRendering &&
+            blurRadius > 0 && blurRadius <= 16 && targetBlurRect.width() >= 16 &&
+            targetBlurRect.height() >= 16;
+    if (useLowRadiusHalfRes) {
+        sk_sp<SkSurface> halfSurfA = makeSurface(2.0f, "DualKawaseV2_LowRadiusHalfA");
+        if (halfSurfA) {
+            SkMatrix halfMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
+            halfMatrix.postScale(0.5f, 0.5f);
+            const auto sourceShader = input->makeShader(
+                    SkTileMode::kClamp, SkTileMode::kClamp,
+                    SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
+            blurInto(halfSurfA, std::move(sourceShader), targetBlurRect, halfMatrix, false, 0,
+                     1.0f, mHalfResDownSampleBlurEffect, "LowRadiusHalfDownsample");
+            if (outHalfResSnapshot != nullptr) {
+                *outHalfResSnapshot = halfSurfA->makeImageSnapshot();
+            }
+            sk_sp<SkImage> halfInput = outHalfResSnapshot != nullptr
+                    ? *outHalfResSnapshot
+                    : halfSurfA->makeTemporaryImage();
+            if (sk_sp<SkImage> blurred = blurLowRadiusHalfRes(context, halfInput, blurRadius)) {
+                return blurred;
+            }
+        }
+    }
+
     // Render into surfaces downscaled by 1x, 2x, 4x and 8x from the initial downscale.
     sk_sp<SkSurface> surfaces[kMaxSurfaces];
     SkImageInfo imageInfos[kMaxSurfaces];
@@ -361,9 +430,22 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
     // Relocate tracking variables across async barriers. If we are not running asynchronously,
     // execute synchronously to save memory/latency.
     if (!usesPipelinedRendering) {
-        executeCascadeBlur(surfaces, imageInfos, filterPasses, filterDepth, step,
-                           usesPreallocatedTextures);
-        return surfaces[0]->makeTemporaryImage();
+        if (outQuarterResSnapshot != nullptr && surfaces[0] != nullptr) {
+            *outQuarterResSnapshot = surfaces[0]->makeImageSnapshot();
+        }
+        // Large-radius 1/8-res fast-path: engage at blurRadius >= 72px (all 3 cascade levels
+        // saturated at alpha=1.0, sigma >= 30px) with variance-compensated step so skipping i=0
+        // produces mathematically identical blur depth to 1/4-res with zero transition jump.
+        const bool useEighthResFastPath =
+                blurRadius >= 72 && filterPasses >= 2 && surfaces[1] != nullptr &&
+                imageInfos[1].width() >= 16 && imageInfos[1].height() >= 16;
+        const int minUpsampleLevel = useEighthResFastPath ? 1 : 0;
+        const float effectiveStep = useEighthResFastPath
+                ? calculateFilterParams(blurRadius, minUpsampleLevel).step
+                : step;
+        executeCascadeBlur(surfaces, imageInfos, filterPasses, filterDepth, effectiveStep,
+                           usesPreallocatedTextures, minUpsampleLevel);
+        return surfaces[minUpsampleLevel]->makeTemporaryImage();
     }
 
     // Update configuration state variables to be consumed by the async swap chains.
@@ -407,6 +489,178 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
             : surfaces[0]->makeTemporaryImage();
 
     return readyTex;
+}
+
+sk_sp<SkImage> KawaseBlurDualFilterV2::blurLowRadiusHalfRes(
+        SkiaGpuContext* context, const sk_sp<SkImage>& halfResInput,
+        const uint32_t blurRadius) const {
+    if (!context || !halfResInput || !mSeparableGaussianBlurEffect || blurRadius == 0 ||
+        blurRadius > 16) {
+        return nullptr;
+    }
+    // Match exact 2D-simulated 1x Gaussian variance of 1/4-res Dual-Kawase at r=17 (64.2 px^2,
+    // sigma_1x = 8.01px) so r=1..16 -> r=17..96 is C1 continuous with zero blur-depth jump.
+    // HalfResDownsample + 1x bilinear upsample already contributes ~1.50 px^2 baseline 1x variance.
+    const float ratio = static_cast<float>(blurRadius) / 17.0f;
+    const float targetVar1x = 64.2f * ratio * ratio;
+    const float extraVarHalf = (targetVar1x - 1.50f) * 0.25f;
+    if (extraVarHalf <= 0.01f) {
+        // For r=1..2, HalfResDownsample itself provides smooth micro-blur that BlurFilter
+        // crossfades against sharp 1x input via mMaxCrossFadeRadius (zero ghosting, zero extra pass).
+        return halfResInput;
+    }
+
+    float sigmaHalf = std::sqrt(extraVarHalf);
+    // Compensate slight tail truncation of the 17-texel [-8, +8] kernel above sigmaHalf > 2.4
+    // so r=16 lands at sigma_1x = 7.54px directly beneath r=17's 8.01px.
+    if (sigmaHalf > 2.4f) {
+        const float d = sigmaHalf - 2.4f;
+        sigmaHalf *= (1.0f + 0.075f * d * d);
+    }
+
+    // Precompute exact 17-texel discrete Gaussian weights and collapse symmetric adjacent pairs
+    // into 4 hardware-bilinear fetches per side (9 fetches total, zero skipped texels -> 0% ghosting).
+    float raw[9];
+    const float invTwoSigmaSq = -0.5f / (sigmaHalf * sigmaHalf);
+    raw[0] = 1.0f;
+    float sum = 1.0f;
+    for (int k = 1; k <= 8; ++k) {
+        raw[k] = std::exp(static_cast<float>(k * k) * invTwoSigmaSq);
+        sum += 2.0f * raw[k];
+    }
+    const float invSum = 1.0f / sum;
+    for (int k = 0; k <= 8; ++k) {
+        raw[k] *= invSum;
+    }
+
+    float offs[4];
+    float ws[4];
+    for (int p = 0; p < 4; ++p) {
+        const int k1 = 2 * p + 1;
+        const int k2 = 2 * p + 2;
+        const float wp = raw[k1] + raw[k2];
+        ws[p] = wp;
+        offs[p] = (wp > 1e-6f) ? (static_cast<float>(k1) + raw[k2] / wp) : static_cast<float>(k1);
+    }
+
+    sk_sp<SkSurface> halfSurfH =
+            context->createRenderTarget(halfResInput->imageInfo(), "DualKawaseV2_LowRadiusSepH");
+    sk_sp<SkSurface> halfSurfV =
+            context->createRenderTarget(halfResInput->imageInfo(), "DualKawaseV2_LowRadiusSepV");
+    if (!halfSurfH || !halfSurfV) {
+        return nullptr;
+    }
+
+    const SkSamplingOptions linearSampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
+    auto runAxisPass = [&](const sk_sp<SkSurface>& dst, const sk_sp<SkImage>& src,
+                           const SkV2 axis, const char* label) {
+        SkRuntimeShaderBuilder builder(mSeparableGaussianBlurEffect);
+        builder.child("child") =
+                src->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, linearSampling);
+        builder.uniform("in_axis") = axis;
+        builder.uniform("in_w0") = raw[0];
+        builder.uniform("in_offsets") = SkV4{offs[0], offs[1], offs[2], offs[3]};
+        builder.uniform("in_weights") = SkV4{ws[0], ws[1], ws[2], ws[3]};
+
+        SkPaint paint;
+        paint.setShader(builder.makeShader(nullptr));
+        paint.setBlendMode(SkBlendMode::kSrc);
+
+        SkiaCapture::OffscreenState captureState;
+        SkCanvas* canvas = mCapture.tryOffscreenCapture(dst.get(), &captureState);
+        if (CC_UNLIKELY(mCapture.isCaptureRunning())) {
+            canvas->drawAnnotation(SkRect::MakeEmpty(), label, nullptr);
+        }
+        canvas->drawPaint(paint);
+        mCapture.endOffscreenCapture(&captureState);
+    };
+
+    runAxisPass(halfSurfH, halfResInput, SkV2{1.0f, 0.0f}, "LowRadiusHalfSepH");
+    runAxisPass(halfSurfV, halfSurfH->makeTemporaryImage(), SkV2{0.0f, 1.0f}, "LowRadiusHalfSepV");
+    return halfSurfV->makeTemporaryImage();
+}
+
+sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImageFromHalfRes(
+        SkiaGpuContext* context, const DisplaySettings& /* display */, const uint32_t blurRadius,
+        const sk_sp<SkImage>& halfResInput, const SkRect& /* blurRect */) const {
+    if (!halfResInput || blurRadius == 0 || blurRadius > 16) {
+        return nullptr;
+    }
+    SFTRACE_INT("KawaseBlur_FilterPasses", 2);
+    SFTRACE_INT("KawaseBlur_RequestedRadius", blurRadius);
+    return blurLowRadiusHalfRes(context, halfResInput, blurRadius);
+}
+
+sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImageFromQuarterRes(
+        SkiaGpuContext* context, const DisplaySettings& /* display */, const uint32_t blurRadius,
+        const sk_sp<SkImage>& quarterResInput, const SkRect& blurRect) const {
+    if (!quarterResInput || blurRadius < 17) {
+        return nullptr;
+    }
+    const FilterParams params = calculateFilterParams(blurRadius);
+    const int filterPasses = params.passes;
+    const float filterDepth = params.depth;
+    const float step = params.step;
+    if (filterPasses <= 0) {
+        return quarterResInput;
+    }
+    SFTRACE_INT("KawaseBlur_FilterPasses", filterPasses);
+    SFTRACE_INT("KawaseBlur_RequestedRadius", blurRadius);
+
+    SkIRect targetBlurRect;
+    blurRect.roundIn(&targetBlurRect);
+
+    auto makeSurface = [&](float scale, const char* label) -> sk_sp<SkSurface> {
+        const int newW =
+                std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.width()) / scale));
+        const int newH =
+                std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.height()) / scale));
+        return context->createRenderTarget(quarterResInput->imageInfo().makeWH(newW, newH), label);
+    };
+
+    const int eighthW =
+            std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.width()) / kScales[1]));
+    const int eighthH =
+            std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.height()) / kScales[1]));
+    const bool useEighthResFastPath =
+            blurRadius >= 72 && filterPasses >= 2 && eighthW >= 16 && eighthH >= 16;
+    const int minUpsampleLevel = useEighthResFastPath ? 1 : 0;
+    const float effectiveStep = useEighthResFastPath
+            ? calculateFilterParams(blurRadius, minUpsampleLevel).step
+            : step;
+
+    sk_sp<SkSurface> surfaces[kMaxSurfaces];
+    SkImageInfo imageInfos[kMaxSurfaces];
+    imageInfos[0] = quarterResInput->imageInfo();
+    for (int i = minUpsampleLevel; i <= filterPasses; i++) {
+        surfaces[i] = makeSurface(kScales[i], "DualKawaseV2_CachedQResStep");
+        if (!surfaces[i]) {
+            return nullptr;
+        }
+        imageInfos[i] = surfaces[i]->imageInfo();
+    }
+
+    // Downsample directly from immutable cached 1/4-res image into level 1 (1/8-res).
+    blurInto(surfaces[1], imageInfos[1].width(), quarterResInput, quarterResInput->bounds(), false,
+             0, 1.0f, mHalfResDownSampleBlurEffect, "HalfResDownsampleFromCache");
+    for (int i = 1; i < filterPasses; i++) {
+        blurInto(surfaces[i + 1], imageInfos[i + 1].width(), surfaces[i]->makeTemporaryImage(),
+                 imageInfos[i].bounds(), false, 0, 1.0f, mHalfResDownSampleBlurEffect,
+                 "HalfResDownsample");
+    }
+
+    if (minUpsampleLevel == 0 && filterDepth < 1.0f) {
+        SkPaint copyPaint;
+        copyPaint.setBlendMode(SkBlendMode::kSrc);
+        surfaces[0]->getCanvas()->drawImage(quarterResInput, 0, 0, SkSamplingOptions(), &copyPaint);
+    }
+
+    for (int i = filterPasses - 1; i >= minUpsampleLevel; i--) {
+        blurInto(surfaces[i], imageInfos[i].width(), surfaces[i + 1]->makeTemporaryImage(),
+                 imageInfos[i + 1].bounds(), false, effectiveStep,
+                 std::min(1.0f, filterDepth - i), mUpSampleBlurEffect, "Upsample");
+    }
+    return surfaces[minUpsampleLevel]->makeTemporaryImage();
 }
 
 void KawaseBlurDualFilterV2::firstFrame(LayerSwapChain* swapChain) {
@@ -557,15 +811,18 @@ void KawaseBlurDualFilterV2::executeCascadeBlur(sk_sp<SkSurface> surfaces[],
                                                 const SkImageInfo imageInfos[],
                                                 const int filterPasses, const float filterDepth,
                                                 const float step,
-                                                const bool usesPreallocatedTextures) const {
+                                                const bool usesPreallocatedTextures,
+                                                const int minUpsampleLevel) const {
     for (int i = 0; i < filterPasses; i++) {
         if (!surfaces[i + 1]) break;
         blurInto(surfaces[i + 1], imageInfos[i + 1].width(), surfaces[i]->makeTemporaryImage(),
                  imageInfos[i].bounds(), usesPreallocatedTextures, 0, 1.0f,
                  mHalfResDownSampleBlurEffect, "HalfResDownsample");
     }
-    for (int i = filterPasses - 1; i >= 0; i--) {
+    for (int i = filterPasses - 1; i >= minUpsampleLevel; i--) {
         if (!surfaces[i] || !surfaces[i + 1]) break;
+        // Always use mUpSampleBlurEffect so in_crossFade = min(1, filterDepth - i) and step
+        // blend every pyramid level continuously with zero pop when filterPasses increments.
         blurInto(surfaces[i], imageInfos[i].width(), surfaces[i + 1]->makeTemporaryImage(),
                  imageInfos[i + 1].bounds(), usesPreallocatedTextures, step,
                  std::min(1.0f, filterDepth - i), mUpSampleBlurEffect, "Upsample");

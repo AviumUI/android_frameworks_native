@@ -201,6 +201,9 @@ struct LayerFECompositionState {
     // Background blur content scale factor, between 0.0 and 1.0
     float backgroundBlurScale{1.0f};
 
+    // Optional material parameters (vibrance, luminance curve, color blending) for background blur
+    BlurMaterial backgroundBlurMaterial{};
+
     // If true, the layer is sampling the background (e.g. for post-processing)
     bool isTextureSamplingBehind{false};
 

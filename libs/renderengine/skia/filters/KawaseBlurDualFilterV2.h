@@ -64,13 +64,27 @@ public:
         float depth;
         float step;
     };
-    static FilterParams calculateFilterParams(uint32_t blurRadius);
+    static FilterParams calculateFilterParams(uint32_t blurRadius, int minUpsampleLevel = 0);
 
     // Execute blur, saving it to a texture
     sk_sp<SkImage> generateTemporaryImage(SkiaGpuContext* context, const DisplaySettings& display,
                                           const uint32_t radius, const sk_sp<SkImage> blurInput,
                                           const SkRect& blurRect,
                                           LayerSwapChain* swapChain = nullptr) const override;
+
+    sk_sp<SkImage> generateTemporaryImageWithSnapshots(
+            SkiaGpuContext* context, const DisplaySettings& display, const uint32_t radius,
+            const sk_sp<SkImage> blurInput, const SkRect& blurRect, LayerSwapChain* swapChain,
+            sk_sp<SkImage>* outQuarterResSnapshot,
+            sk_sp<SkImage>* outHalfResSnapshot) const override;
+
+    sk_sp<SkImage> generateTemporaryImageFromQuarterRes(
+            SkiaGpuContext* context, const DisplaySettings& display, const uint32_t radius,
+            const sk_sp<SkImage>& quarterResInput, const SkRect& blurRect) const override;
+
+    sk_sp<SkImage> generateTemporaryImageFromHalfRes(
+            SkiaGpuContext* context, const DisplaySettings& display, const uint32_t radius,
+            const sk_sp<SkImage>& halfResInput, const SkRect& blurRect) const override;
 
     bool areBuffersPreallocated(const SkiaGpuContext* context, ui::Size displaySize,
                                 LayerSwapChain* chain = nullptr) const override;
@@ -91,6 +105,7 @@ private:
     sk_sp<SkRuntimeEffect> mQuarterResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
+    sk_sp<SkRuntimeEffect> mSeparableGaussianBlurEffect;
 
     AutoBackendTexture::CleanupManager& mTextureCleanupMgr;
     const SkiaCapture& mCapture;
@@ -107,7 +122,12 @@ private:
 
     void executeCascadeBlur(sk_sp<SkSurface> surfaces[], const SkImageInfo imageInfos[],
                             const int filterPasses, const float filterDepth, const float step,
-                            const bool usesPreallocatedTextures) const;
+                            const bool usesPreallocatedTextures,
+                            const int minUpsampleLevel = 0) const;
+
+    sk_sp<SkImage> blurLowRadiusHalfRes(SkiaGpuContext* context,
+                                        const sk_sp<SkImage>& halfResInput,
+                                        uint32_t blurRadius) const;
 };
 
 } // namespace skia

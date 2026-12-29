@@ -38,6 +38,7 @@ inline bool equalIgnoringSource(const renderengine::LayerSettings& lhs,
             lhs.disableBlending == rhs.disableBlending && lhs.shadow == rhs.shadow &&
             lhs.backgroundBlurRadius == rhs.backgroundBlurRadius &&
             lhs.backgroundBlurScale == rhs.backgroundBlurScale &&
+            lhs.backgroundBlurMaterial == rhs.backgroundBlurMaterial &&
             lhs.stretchEffect == rhs.stretchEffect &&
             lhs.edgeExtensionEffect == rhs.edgeExtensionEffect &&
             lhs.whitePointNits == rhs.whitePointNits && lhs.blurRegions == rhs.blurRegions;

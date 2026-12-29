@@ -644,6 +644,8 @@ public:
                                                 int blurThrottlingTargetFps);
         Transaction& setBackgroundBlurScale(const sp<SurfaceControl>& sc,
                                              float backgroundBlurScale);
+        Transaction& setBackgroundBlurMaterial(const sp<SurfaceControl>& sc,
+                                               const BlurMaterial& material);
         Transaction& setBlurRegions(const sp<SurfaceControl>& sc,
                                     const std::vector<BlurRegion>& regions);
         Transaction& setLayerStack(const sp<SurfaceControl>&, ui::LayerStack);

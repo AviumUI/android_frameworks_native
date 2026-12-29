@@ -28,6 +28,11 @@ Y(0x188a0000__V0_SRGB__true__0x9010000__Shader,             17)
 X(BoxShadowEffect,                                          18)
 Y(BT2020_HLG__UNKNOWN__false__UNKNOWN__Shader,              19)
 Y(BT2020_ITU_PQ__DISPLAY_P3__false__0x90a0000__Shader,      20)
+X(BlurFilter_EnhanceEffect,                                 21)
+X(BlurFilter_MixEnhanceEffect,                              22)
+X(BlurFilter_LowResMaterialEffect,                          23)
+X(BlurFilter_FastUpsampleEffect,                            24)
+X(KawaseBlurDualFilterV2_SeparableGaussianBlurEffect,       25)
 
  // IMPORTANT: Do not change the order of existing effects in this list.
  //

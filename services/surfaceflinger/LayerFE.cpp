@@ -177,12 +177,14 @@ std::optional<compositionengine::LayerFE::LayerSettings> LayerFE::prepareClientC
         case LayerFE::ClientCompositionTargetSettings::BlurSetting::Enabled:
             layerSettings.backgroundBlurRadius = mSnapshot->backgroundBlurRadius.get();
             layerSettings.backgroundBlurScale = mSnapshot->backgroundBlurScale;
+            layerSettings.backgroundBlurMaterial = mSnapshot->backgroundBlurMaterial;
             layerSettings.blurRegions = mSnapshot->blurRegions;
             layerSettings.blurRegionTransform = mSnapshot->localTransformInverse.asMatrix4();
             break;
         case LayerFE::ClientCompositionTargetSettings::BlurSetting::BackgroundBlurOnly:
             layerSettings.backgroundBlurRadius = mSnapshot->backgroundBlurRadius.get();
             layerSettings.backgroundBlurScale = mSnapshot->backgroundBlurScale;
+            layerSettings.backgroundBlurMaterial = mSnapshot->backgroundBlurMaterial;
             break;
         case LayerFE::ClientCompositionTargetSettings::BlurSetting::BlurRegionsOnly:
             layerSettings.blurRegions = mSnapshot->blurRegions;

@@ -163,6 +163,7 @@ struct LayerSettings {
     int backgroundBlurRadius = 0;
     int32_t blurThrottlingTargetFps = 0;
     float backgroundBlurScale = 1.0f;
+    BlurMaterial backgroundBlurMaterial = {};
 
     std::vector<BlurRegion> blurRegions;
 
@@ -244,6 +245,7 @@ static inline bool operator==(const LayerSettings& lhs, const LayerSettings& rhs
             lhs.skipContentDraw == rhs.skipContentDraw && lhs.shadow == rhs.shadow &&
             lhs.backgroundBlurRadius == rhs.backgroundBlurRadius &&
             lhs.backgroundBlurScale == rhs.backgroundBlurScale &&
+            lhs.backgroundBlurMaterial == rhs.backgroundBlurMaterial &&
             lhs.blurRegionTransform == rhs.blurRegionTransform &&
             lhs.stretchEffect == rhs.stretchEffect &&
             lhs.edgeExtensionEffect == rhs.edgeExtensionEffect &&

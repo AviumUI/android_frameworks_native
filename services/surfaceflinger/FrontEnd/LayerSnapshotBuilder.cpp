@@ -1427,11 +1427,13 @@ void LayerSnapshotBuilder::updateSnapshot(LayerSnapshot& snapshot, const Args& a
         snapshot.clientChanges &
                 (layer_state_t::eBackgroundBlurRadiusChanged |
                  layer_state_t::eBackgroundBlurScaleChanged |
+                 layer_state_t::eBackgroundBlurMaterialChanged |
                  layer_state_t::eBlurRegionsChanged |
                  layer_state_t::eAlphaChanged)) {
         snapshot.backgroundBlurRadius = static_cast<int>(parentSnapshot.color.get().a *
                                                          (float)requested.backgroundBlurRadius);
         snapshot.backgroundBlurScale = requested.backgroundBlurScale;
+        snapshot.backgroundBlurMaterial = requested.backgroundBlurMaterial;
         snapshot.blurRegions = requested.blurRegions;
         for (auto& region : snapshot.blurRegions) {
             region.alpha = region.alpha * snapshot.color.get().a;
