@@ -638,6 +638,7 @@ private:
     bool mDispatchEnabled GUARDED_BY(mLock);
     bool mDispatchFrozen GUARDED_BY(mLock);
     bool mDispatchFrozenExt GUARDED_BY(mLock);
+    std::atomic<bool> mSystemGestureActive{false};
     bool mInputFilterEnabled GUARDED_BY(mLock);
 
     // This map is not really needed, but it helps a lot with debugging (dumpsys input).

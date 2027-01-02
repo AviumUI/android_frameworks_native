@@ -1676,6 +1676,7 @@ bool InputDispatcher::dispatchDeviceResetLocked(nsecs_t currentTime,
     mTouchStates.removeAllPointersForDevice(entry.deviceId);
     mDispatchFrozenExt = false;
     mSystemGestureFreezeDeadline = LLONG_MAX;
+    mSystemGestureActive.store(false, std::memory_order_release);
     return true;
 }
 
@@ -3371,10 +3372,11 @@ void InputDispatcher::prepareDispatchCycleLocked(nsecs_t currentTime,
         if (inputTarget.getPointerIds().count() != originalMotionEntry.getPointerCount()) {
             if (!inputTarget.firstDownTimeInTarget.has_value()) {
                 logDispatchStateLocked();
-                LOG(FATAL) << "Splitting motion events requires a down time to be set for the "
-                              "target on connection "
-                           << connection->getInputChannelName() << " for "
-                           << originalMotionEntry.getDescription();
+                LOG(WARNING) << "Dropping split motion event: missing down time for target on "
+                                "connection "
+                             << connection->getInputChannelName() << " for "
+                             << originalMotionEntry.getDescription();
+                return;
             }
             std::unique_ptr<MotionEntry> splitMotionEntry =
                     splitMotionEvent(originalMotionEntry, inputTarget.getPointerIds(),
@@ -4426,9 +4428,10 @@ std::unique_ptr<MotionEntry> InputDispatcher::splitMotionEvent(
     //   correctly.
     if (action == AMOTION_EVENT_ACTION_DOWN && splitDownTime != originalMotionEntry.eventTime) {
         logDispatchStateLocked();
-        LOG_ALWAYS_FATAL("Split motion event has mismatching downTime and eventTime for "
-                         "ACTION_DOWN, motionEntry=%s, splitDownTime=%" PRId64 "ns",
-                         originalMotionEntry.getDescription().c_str(), splitDownTime);
+        ALOGW("Dropping split motion event with mismatching downTime and eventTime for "
+              "ACTION_DOWN, motionEntry=%s, splitDownTime=%" PRId64 "ns",
+              originalMotionEntry.getDescription().c_str(), splitDownTime);
+        return nullptr;
     }
 
     int32_t newId = mIdGenerator.nextId();
@@ -4671,11 +4674,15 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
     };
 
     const bool shouldCheckSystemGesture = isDefaultTouchscreen && isPopupGestureEnabled();
+    const bool isGestureTracking = mSystemGestureActive.load(std::memory_order_acquire);
+    const bool shouldCallExtPolicy =
+            shouldCheckSystemGesture &&
+            (maskedAction == AMOTION_EVENT_ACTION_DOWN || isGestureTracking);
 
     android::base::Timer t;
     mPolicy.interceptMotionBeforeQueueing(args.displayId, args.source, args.action, args.eventTime,
                                           policyFlags);
-    if (shouldCheckSystemGesture) {
+    if (shouldCallExtPolicy) {
         ui::Transform displayTransform;
         {
             std::scoped_lock _l(mLock);
@@ -4691,6 +4698,14 @@ void InputDispatcher::notifyMotion(const NotifyMotionArgs& args) {
                             args.downTime, args.eventTime, args.getPointerCount(),
                             args.pointerProperties.data(), args.pointerCoords.data());
         mPolicy.interceptMotionBeforeQueueingExt(extEvent, policyFlags);
+
+        const bool stillTracking =
+                (policyFlags &
+                 (POLICY_FLAG_SYSTEM_GESTURE_DOWN | POLICY_FLAG_SYSTEM_GESTURE_MOVE |
+                  POLICY_FLAG_SYSTEM_GESTURE_MOVE_TRIGGERED)) != 0;
+        mSystemGestureActive.store(stillTracking, std::memory_order_release);
+    } else if (!shouldCheckSystemGesture && isGestureTracking) {
+        mSystemGestureActive.store(false, std::memory_order_release);
     }
     if (t.duration() > SLOW_INTERCEPTION_THRESHOLD) {
         ALOGW("Excessive delay in interceptMotionBeforeQueueing; took %s ms",
